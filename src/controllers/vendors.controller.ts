@@ -83,10 +83,10 @@ export async function getVendor(req: Request, res: Response) {
     .maybeSingle();
 
   if (error) throw new ApiError(500, error.message);
-  if (!data) throw new ApiError(404, "Vendor not found");
+  if (!data) throw new ApiError(404, "Supplier not found");
   const ownerId = creatorScope(req);
   if (ownerId && !(await visibleVendorIds(req.storeId!, ownerId)).includes(data.id)) {
-    throw new ApiError(404, "Vendor not found");
+    throw new ApiError(404, "Supplier not found");
   }
   const [withAggregates] = await attachVendorAggregates(req.storeId!, [data], ownerId);
   res.json({ data: withAggregates });
@@ -94,7 +94,7 @@ export async function getVendor(req: Request, res: Response) {
 
 export async function createVendor(req: Request, res: Response) {
   const parsed = createVendorSchema.safeParse(req.body);
-  if (!parsed.success) throw new ApiError(400, "Invalid vendor payload", parsed.error.flatten());
+  if (!parsed.success) throw new ApiError(400, "Invalid supplier details", parsed.error.flatten());
 
   const { data, error } = await supabase
     .from("vendors")
@@ -108,7 +108,7 @@ export async function createVendor(req: Request, res: Response) {
 
 export async function updateVendor(req: Request, res: Response) {
   const parsed = updateVendorSchema.safeParse(req.body);
-  if (!parsed.success) throw new ApiError(400, "Invalid vendor payload", parsed.error.flatten());
+  if (!parsed.success) throw new ApiError(400, "Invalid supplier details", parsed.error.flatten());
 
   const { data: existing, error: existingError } = await supabase
     .from("vendors")
@@ -117,7 +117,7 @@ export async function updateVendor(req: Request, res: Response) {
     .eq("store_id", req.storeId!)
     .maybeSingle();
   if (existingError) throw new ApiError(500, existingError.message);
-  if (!existing) throw new ApiError(404, "Vendor not found");
+  if (!existing) throw new ApiError(404, "Supplier not found");
   assertCanEdit(req, existing.created_by);
 
   const { data, error } = await supabase
@@ -129,7 +129,7 @@ export async function updateVendor(req: Request, res: Response) {
     .maybeSingle();
 
   if (error) throw new ApiError(500, error.message);
-  if (!data) throw new ApiError(404, "Vendor not found");
+  if (!data) throw new ApiError(404, "Supplier not found");
   res.json({ data });
 }
 
@@ -141,7 +141,7 @@ export async function deleteVendor(req: Request, res: Response) {
     .eq("store_id", req.storeId!)
     .maybeSingle();
   if (existingError) throw new ApiError(500, existingError.message);
-  if (!existing) throw new ApiError(404, "Vendor not found");
+  if (!existing) throw new ApiError(404, "Supplier not found");
   assertCanEdit(req, existing.created_by);
 
   const { count, error: countError } = await supabase

@@ -1,16 +1,18 @@
+import { createHash } from "node:crypto";
+
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
 
 export const PLANS = {
-  starter: { name: "Starter", scans: 90, amountCents: 4900 },
-  standard: { name: "Standard", scans: 160, amountCents: 6400 },
-  plus: { name: "Plus", scans: 250, amountCents: 7900 },
+  starter: { name: "Starter", scans: 90, amountCents: 1999 },
+  standard: { name: "Standard", scans: 160, amountCents: 2999 },
+  plus: { name: "Plus", scans: 250, amountCents: 3999 },
 } as const;
 
 export const TOPUPS = {
-  scan_1: { scans: 1, amountCents: 500 },
-  scan_5: { scans: 5, amountCents: 1500 },
-  scan_10: { scans: 10, amountCents: 2500 },
+  scan_1: { scans: 1, amountCents: 299 },
+  scan_5: { scans: 5, amountCents: 999 },
+  scan_10: { scans: 10, amountCents: 1499 },
 } as const;
 
 export type PlanId = keyof typeof PLANS;
@@ -18,6 +20,8 @@ export type TopupId = keyof typeof TOPUPS;
 
 const GRACE_DAYS = 14;
 const TOPUP_DAYS = 90;
+
+export const TRIAL = { days: 7, scans: 50 } as const;
 
 export type ScanHold = { skipped: true } | { skipped: false; lotId: string };
 
@@ -29,6 +33,8 @@ interface StoreBillingRow {
   subscription_status: string;
   subscription_plan: string | null;
   grace_until: string | null;
+  trial_started_at: string | null;
+  trial_ends_at: string | null;
   stripe_customer_id: string | null;
   stripe_subscription_id: string | null;
   subscription_override: SubscriptionOverride;
@@ -49,20 +55,31 @@ export function isTopupId(value: string): value is TopupId {
   return value in TOPUPS;
 }
 
-export async function getSettings(): Promise<{ subscription_mode: boolean }> {
-  const { data, error } = await supabase.from("platform_settings").select("subscription_mode").eq("id", 1).single();
-  if (error) throw new ApiError(500, error.message);
-  return { subscription_mode: Boolean(data.subscription_mode) };
+export interface PlatformSettings {
+  subscription_mode: boolean;
+  trial_mode: boolean;
 }
 
-export async function setSubscriptionMode(enabled: boolean): Promise<{ subscription_mode: boolean }> {
+export async function getSettings(): Promise<PlatformSettings> {
+  const { data, error } = await supabase
+    .from("platform_settings")
+    .select("subscription_mode, trial_mode")
+    .eq("id", 1)
+    .single();
+  if (error) throw new ApiError(500, error.message);
+  return { subscription_mode: Boolean(data.subscription_mode), trial_mode: Boolean(data.trial_mode) };
+}
+
+/** Stores get the free trial instead of the grace window while trial mode is on. */
+export async function setSubscriptionMode(enabled: boolean): Promise<PlatformSettings> {
   const { error } = await supabase
     .from("platform_settings")
     .update({ subscription_mode: enabled, updated_at: new Date().toISOString() })
     .eq("id", 1);
   if (error) throw new ApiError(500, error.message);
 
-  if (enabled) {
+  const settings = await getSettings();
+  if (enabled && !settings.trial_mode) {
     const graceUntil = new Date(Date.now() + GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
     const { error: graceError } = await supabase
       .from("stores")
@@ -72,13 +89,23 @@ export async function setSubscriptionMode(enabled: boolean): Promise<{ subscript
     if (graceError) throw new ApiError(500, graceError.message);
   }
 
-  return { subscription_mode: enabled };
+  return settings;
+}
+
+/** Off stops new trials. A trial that is already running finishes. */
+export async function setTrialMode(enabled: boolean): Promise<PlatformSettings> {
+  const { error } = await supabase
+    .from("platform_settings")
+    .update({ trial_mode: enabled, updated_at: new Date().toISOString() })
+    .eq("id", 1);
+  if (error) throw new ApiError(500, error.message);
+  return getSettings();
 }
 
 async function loadStore(storeId: string): Promise<StoreBillingRow> {
   const { data, error } = await supabase
     .from("stores")
-    .select("id, name, subscription_status, subscription_plan, grace_until, stripe_customer_id, stripe_subscription_id, subscription_override")
+    .select("id, name, subscription_status, subscription_plan, grace_until, trial_started_at, trial_ends_at, stripe_customer_id, stripe_subscription_id, subscription_override")
     .eq("id", storeId)
     .single();
   if (error) throw new ApiError(500, error.message);
@@ -95,7 +122,55 @@ function isPaying(store: StoreBillingRow): boolean {
   return store.subscription_status === "active" && !!store.subscription_plan;
 }
 
-export async function scanBalances(storeId: string): Promise<{ plan: number; topup: number }> {
+/** A canceled plan ends the trial too: the store already moved on from it. */
+export function inTrial(store: Pick<StoreBillingRow, "subscription_status" | "trial_ends_at">): boolean {
+  return (
+    store.subscription_status !== "active" &&
+    store.subscription_status !== "canceled" &&
+    !!store.trial_ends_at &&
+    new Date(store.trial_ends_at).getTime() > Date.now()
+  );
+}
+
+/** Identifies an owner across deleted accounts without keeping the email. */
+async function ownerKey(storeId: string): Promise<string> {
+  const { data: owner, error } = await supabase
+    .from("store_members")
+    .select("user_id")
+    .eq("store_id", storeId)
+    .eq("role", "owner")
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  if (!owner) return hash(storeId);
+  const { data: profile, error: profileError } = await supabase
+    .from("user_profiles")
+    .select("email")
+    .eq("user_id", owner.user_id as string)
+    .maybeSingle();
+  if (profileError) throw new ApiError(500, profileError.message);
+  const email = (profile?.email as string | undefined)?.trim().toLowerCase();
+  return hash(email || (owner.user_id as string));
+}
+
+function hash(value: string): string {
+  return createHash("sha256").update(`invomatch-trial:${value}`).digest("hex");
+}
+
+async function trialAvailable(settings: PlatformSettings, store: StoreBillingRow): Promise<boolean> {
+  if (!settings.trial_mode) return false;
+  if (!subscriptionEnforced(settings.subscription_mode, store.subscription_override)) return false;
+  if (store.trial_started_at || store.subscription_status !== "trial" || store.subscription_plan) return false;
+  const { data, error } = await supabase
+    .from("trial_claims")
+    .select("owner_hash")
+    .eq("owner_hash", await ownerKey(store.id))
+    .maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  return !data;
+}
+
+export async function scanBalances(storeId: string): Promise<{ plan: number; topup: number; trial: number }> {
   const { data, error } = await supabase
     .from("scan_lots")
     .select("source, scans_remaining, expires_at")
@@ -105,17 +180,21 @@ export async function scanBalances(storeId: string): Promise<{ plan: number; top
   const now = Date.now();
   let plan = 0;
   let topup = 0;
+  let trial = 0;
   for (const lot of data ?? []) {
     if (lot.scans_remaining <= 0) continue;
     if (lot.expires_at && new Date(lot.expires_at as string).getTime() <= now) continue;
     if (lot.source === "plan") plan += lot.scans_remaining as number;
+    else if (lot.source === "trial") trial += lot.scans_remaining as number;
     else topup += lot.scans_remaining as number;
   }
-  return { plan, topup };
+  return { plan, topup, trial };
 }
 
 export async function billingSnapshot(storeId: string) {
   const [settings, store, balances] = await Promise.all([getSettings(), loadStore(storeId), scanBalances(storeId)]);
+  const trialing = inTrial(store);
+  const available = !isPaying(store) && !inGrace(store) && (await trialAvailable(settings, store));
   return {
     subscription_mode: subscriptionEnforced(settings.subscription_mode, store.subscription_override),
     plan: store.subscription_plan,
@@ -124,7 +203,16 @@ export async function billingSnapshot(storeId: string) {
     in_grace: inGrace(store) && !isPaying(store),
     plan_scans_remaining: balances.plan,
     topup_scans_remaining: balances.topup,
-    scans_remaining: balances.plan + balances.topup,
+    scans_remaining: balances.plan + balances.topup + balances.trial,
+    trial: {
+      available,
+      active: trialing,
+      ended: !trialing && !!store.trial_ends_at && !isPaying(store),
+      ends_at: store.trial_ends_at,
+      scans_remaining: trialing ? balances.trial : 0,
+      days: TRIAL.days,
+      scans: TRIAL.scans,
+    },
     plans: PLANS,
     topups: TOPUPS,
   };
@@ -133,6 +221,7 @@ export async function billingSnapshot(storeId: string) {
 /**
  * Call before a Claude scan. When this store is not required to subscribe,
  * or it is inside the grace window and has not subscribed, nothing is reserved.
+ * A store that has not used its free trial starts it here, with its first scan.
  * A reserved scan must be refunded if the scan fails.
  */
 export async function beginScan(storeId: string): Promise<ScanHold> {
@@ -141,17 +230,40 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
 
   if (!isPaying(store)) {
     if (inGrace(store)) return { skipped: true };
-    throw new ApiError(
-      402,
-      "This store needs a plan before it can scan invoices or check deliveries.",
-      undefined,
-      "subscription_required",
-    );
+
+    if (!inTrial(store)) {
+      if (store.trial_ends_at) {
+        throw new ApiError(
+          402,
+          "Your free trial has ended. Choose a plan to keep scanning.",
+          undefined,
+          "subscription_required",
+        );
+      }
+      if (!(await trialAvailable(settings, store)) || !(await startTrial(storeId))) {
+        throw new ApiError(
+          402,
+          "This store needs a plan before it can scan invoices or check deliveries.",
+          undefined,
+          "subscription_required",
+        );
+      }
+    }
+
+    const trialLot = await consumeScan(storeId);
+    if (!trialLot) {
+      throw new ApiError(
+        402,
+        `You have used all ${TRIAL.scans} scans in your free trial. Choose a plan to keep scanning.`,
+        undefined,
+        "scans_exhausted",
+      );
+    }
+    return { skipped: false, lotId: trialLot };
   }
 
-  const { data, error } = await supabase.rpc("consume_scan", { target_store: storeId });
-  if (error) throw new ApiError(500, error.message);
-  if (!data) {
+  const lotId = await consumeScan(storeId);
+  if (!lotId) {
     throw new ApiError(
       402,
       "This store is out of scans. The owner can buy more or move to a larger plan.",
@@ -159,7 +271,25 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
       "scans_exhausted",
     );
   }
-  return { skipped: false, lotId: data as string };
+  return { skipped: false, lotId };
+}
+
+async function consumeScan(storeId: string): Promise<string | null> {
+  const { data, error } = await supabase.rpc("consume_scan", { target_store: storeId });
+  if (error) throw new ApiError(500, error.message);
+  return (data as string | null) ?? null;
+}
+
+/** True also when another request from this store started the trial a moment ago. */
+async function startTrial(storeId: string): Promise<boolean> {
+  const { data, error } = await supabase.rpc("start_trial", {
+    target_store: storeId,
+    owner_key: await ownerKey(storeId),
+    days: TRIAL.days,
+    scans: TRIAL.scans,
+  });
+  if (error) throw new ApiError(500, error.message);
+  return Boolean(data) || inTrial(await loadStore(storeId));
 }
 
 export async function refundScan(hold: ScanHold): Promise<void> {
@@ -232,6 +362,14 @@ export async function replacePlanScans(storeId: string, plan: PlanId, periodEnd:
     .gt("scans_remaining", 0)
     .neq("stripe_id", stripeId);
   if (error) throw new ApiError(500, error.message);
+
+  const { error: trialError } = await supabase
+    .from("scan_lots")
+    .update({ scans_remaining: 0 })
+    .eq("store_id", storeId)
+    .eq("source", "trial")
+    .gt("scans_remaining", 0);
+  if (trialError) throw new ApiError(500, trialError.message);
 }
 
 export async function grantTopup(storeId: string, topup: TopupId, stripeId: string): Promise<void> {
@@ -318,7 +456,7 @@ export async function setStoreSubscriptionOverride(
 ): Promise<{ subscription_override: SubscriptionOverride; grace_until: string | null; subscription_enforced: boolean }> {
   const [settings, store] = await Promise.all([getSettings(), loadStore(storeId)]);
   const patch: { subscription_override: SubscriptionOverride; grace_until?: string } = { subscription_override: override };
-  if (override === "on" && !store.grace_until && !isPaying(store)) {
+  if (override === "on" && !settings.trial_mode && !store.grace_until && !isPaying(store)) {
     patch.grace_until = new Date(Date.now() + GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
   }
   const { error } = await supabase.from("stores").update(patch).eq("id", storeId);

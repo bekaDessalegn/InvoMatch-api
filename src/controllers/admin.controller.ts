@@ -3,11 +3,22 @@ import { z } from "zod";
 
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
-import { adjustScans, scanBalances, setStoreSubscriptionOverride, setSubscriptionMode, subscriptionEnforced } from "../services/billing";
+import {
+  adjustScans,
+  inTrial,
+  scanBalances,
+  setStoreSubscriptionOverride,
+  setSubscriptionMode,
+  setTrialMode,
+  subscriptionEnforced,
+} from "../services/billing";
 
-const settingsSchema = z.object({
-  subscription_mode: z.boolean(),
-});
+const settingsSchema = z
+  .object({
+    subscription_mode: z.boolean().optional(),
+    trial_mode: z.boolean().optional(),
+  })
+  .refine((value) => value.subscription_mode !== undefined || value.trial_mode !== undefined, "Nothing to change.");
 
 const overrideSchema = z.object({
   override: z.enum(["on", "off", "platform"]),
@@ -25,8 +36,8 @@ export async function getAdminOverview(_req: Request, res: Response) {
 
   const [{ data: settings, error: settingsError }, { data: stores, error: storesError }, { count, error: scanError }] =
     await Promise.all([
-      supabase.from("platform_settings").select("subscription_mode").eq("id", 1).single(),
-      supabase.from("stores").select("id, subscription_status, subscription_plan, subscription_override"),
+      supabase.from("platform_settings").select("subscription_mode, trial_mode").eq("id", 1).single(),
+      supabase.from("stores").select("id, subscription_status, subscription_plan, subscription_override, trial_ends_at"),
       supabase
         .from("scan_ledger")
         .select("id", { count: "exact", head: true })
@@ -43,6 +54,8 @@ export async function getAdminOverview(_req: Request, res: Response) {
   res.json({
     data: {
       subscription_mode: platformOn,
+      trial_mode: Boolean(settings.trial_mode),
+      on_trial: rows.filter((store) => inTrial(store as Parameters<typeof inTrial>[0])).length,
       stores: rows.length,
       paying: rows.filter((store) => store.subscription_status === "active" && store.subscription_plan).length,
       scans_this_month: count ?? 0,
@@ -55,7 +68,7 @@ export async function getAdminOverview(_req: Request, res: Response) {
 }
 
 export async function getAdminSettings(_req: Request, res: Response) {
-  const { data, error } = await supabase.from("platform_settings").select("subscription_mode, updated_at").eq("id", 1).single();
+  const { data, error } = await supabase.from("platform_settings").select("subscription_mode, trial_mode, updated_at").eq("id", 1).single();
   if (error) throw new ApiError(500, error.message);
   res.json({ data });
 }
@@ -63,7 +76,11 @@ export async function getAdminSettings(_req: Request, res: Response) {
 export async function patchAdminSettings(req: Request, res: Response) {
   const parsed = settingsSchema.safeParse(req.body);
   if (!parsed.success) throw new ApiError(400, "Invalid settings", parsed.error.flatten());
-  const data = await setSubscriptionMode(parsed.data.subscription_mode);
+  const { subscription_mode: subscriptionMode, trial_mode: trialMode } = parsed.data;
+  // The trial goes first: turning subscriptions on checks it to decide
+  // whether stores get a trial or the grace window.
+  let data = trialMode === undefined ? undefined : await setTrialMode(trialMode);
+  if (subscriptionMode !== undefined) data = await setSubscriptionMode(subscriptionMode);
   res.json({ data });
 }
 
@@ -73,7 +90,7 @@ export async function listAdminStores(_req: Request, res: Response) {
       supabase.from("platform_settings").select("subscription_mode").eq("id", 1).single(),
       supabase
         .from("stores")
-        .select("id, name, subscription_status, subscription_plan, subscription_override, grace_until, created_at")
+        .select("id, name, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at")
         .order("created_at", { ascending: false }),
       supabase.from("store_members").select("store_id, user_id, role").eq("role", "owner"),
       supabase.from("user_profiles").select("user_id, email, full_name"),
@@ -94,12 +111,14 @@ export async function listAdminStores(_req: Request, res: Response) {
       const owner = ownerId ? profileByUser.get(ownerId) : undefined;
       return {
         ...store,
+        in_trial: inTrial(store as Parameters<typeof inTrial>[0]),
         owner_name: (owner?.full_name as string | undefined) ?? null,
         owner_email: (owner?.email as string | undefined) ?? null,
         subscription_enforced: subscriptionEnforced(platformOn, normalizeOverride(store.subscription_override)),
         plan_scans_remaining: balances.plan,
         topup_scans_remaining: balances.topup,
-        scans_remaining: balances.plan + balances.topup,
+        trial_scans_remaining: balances.trial,
+        scans_remaining: balances.plan + balances.topup + balances.trial,
       };
     }),
   );
@@ -113,7 +132,7 @@ export async function getAdminStore(req: Request, res: Response) {
     await Promise.all([
       supabase
         .from("stores")
-        .select("id, name, subscription_status, subscription_plan, subscription_override, grace_until, created_at, stripe_customer_id")
+        .select("id, name, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at, stripe_customer_id")
         .eq("id", storeId)
         .maybeSingle(),
       supabase.from("store_members").select("user_id, role, created_at").eq("store_id", storeId),
@@ -149,11 +168,13 @@ export async function getAdminStore(req: Request, res: Response) {
       ...store,
       subscription_override: normalizeOverride(store.subscription_override),
       subscription_enforced: subscriptionEnforced(Boolean(settings.subscription_mode), normalizeOverride(store.subscription_override)),
+      in_trial: inTrial(store as Parameters<typeof inTrial>[0]),
       has_stripe: Boolean(store.stripe_customer_id),
       ...{
         plan_scans_remaining: balances.plan,
         topup_scans_remaining: balances.topup,
-        scans_remaining: balances.plan + balances.topup,
+        trial_scans_remaining: balances.trial,
+        scans_remaining: balances.plan + balances.topup + balances.trial,
       },
       members: (members ?? []).map((member) => {
         const profile = profileByUser.get(member.user_id as string);
@@ -187,7 +208,7 @@ export async function postAdminScanAdjustment(req: Request, res: Response) {
   const storeId = req.params.id as string;
   await adjustScans(storeId, parsed.data.delta, parsed.data.note.trim());
   const balances = await scanBalances(storeId);
-  res.json({ data: { scans_remaining: balances.plan + balances.topup, ...balances } });
+  res.json({ data: { scans_remaining: balances.plan + balances.topup + balances.trial, ...balances } });
 }
 
 function normalizeOverride(value: unknown): "on" | "off" | null {
