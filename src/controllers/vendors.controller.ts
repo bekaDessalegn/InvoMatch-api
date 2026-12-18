@@ -4,6 +4,7 @@ import { z } from "zod";
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
 import { assertCanEdit, creatorScope, visibleVendorIds } from "../utils/access";
+import { readAll } from "../utils/page";
 
 const createVendorSchema = z.object({
   name: z.string().min(1),
@@ -21,27 +22,23 @@ const updateVendorSchema = createVendorSchema.partial();
  * grouping is simpler and fast enough — no need for a DB view/RPC.
  */
 async function attachVendorAggregates(
-  storeId: string,
+  storeIds: string[],
   vendors: Record<string, unknown>[],
   createdBy?: string
 ) {
   if (vendors.length === 0) return vendors;
 
-  let invoiceQuery = supabase
-    .from("invoices")
-    .select("vendor_id, total, invoice_date, status")
-    .eq("store_id", storeId);
-  if (createdBy) invoiceQuery = invoiceQuery.eq("created_by", createdBy);
-
-  const { data: invoices, error } = await invoiceQuery;
-
-  if (error) throw new ApiError(500, error.message);
+  const invoices = await readAll<{ vendor_id: string; total: number; invoice_date: string; status: string }>((from, to) => {
+    let query = supabase.from("invoices").select("vendor_id, total, invoice_date, status").in("store_id", storeIds);
+    if (createdBy) query = query.eq("created_by", createdBy);
+    return query.order("id").range(from, to);
+  });
 
   const yearStart = `${new Date().getFullYear()}-01-01`;
   const totals = new Map<string, number>();
   const lastDates = new Map<string, string>();
 
-  for (const inv of invoices ?? []) {
+  for (const inv of invoices) {
     if (inv.status !== "confirmed") continue;
     if (inv.invoice_date >= yearStart) {
       totals.set(inv.vendor_id, (totals.get(inv.vendor_id) ?? 0) + Number(inv.total));
@@ -59,9 +56,9 @@ async function attachVendorAggregates(
 
 export async function listVendors(req: Request, res: Response) {
   const ownerId = creatorScope(req);
-  let query = supabase.from("vendors").select("*").eq("store_id", req.storeId!).order("created_at", { ascending: false });
+  let query = supabase.from("vendors").select("*").eq("store_id", req.accountId!).order("created_at", { ascending: false });
   if (ownerId) {
-    const ids = await visibleVendorIds(req.storeId!, ownerId);
+    const ids = await visibleVendorIds(req.accountId!, req.storeIds!, ownerId);
     if (ids.length === 0) {
       res.json({ data: [] });
       return;
@@ -71,7 +68,7 @@ export async function listVendors(req: Request, res: Response) {
 
   const { data, error } = await query;
   if (error) throw new ApiError(500, error.message);
-  res.json({ data: await attachVendorAggregates(req.storeId!, data ?? [], ownerId) });
+  res.json({ data: await attachVendorAggregates(req.storeIds!, data ?? [], ownerId) });
 }
 
 export async function getVendor(req: Request, res: Response) {
@@ -79,16 +76,16 @@ export async function getVendor(req: Request, res: Response) {
     .from("vendors")
     .select("*")
     .eq("id", req.params.id)
-    .eq("store_id", req.storeId!)
+    .eq("store_id", req.accountId!)
     .maybeSingle();
 
   if (error) throw new ApiError(500, error.message);
   if (!data) throw new ApiError(404, "Supplier not found");
   const ownerId = creatorScope(req);
-  if (ownerId && !(await visibleVendorIds(req.storeId!, ownerId)).includes(data.id)) {
+  if (ownerId && !(await visibleVendorIds(req.accountId!, req.storeIds!, ownerId)).includes(data.id)) {
     throw new ApiError(404, "Supplier not found");
   }
-  const [withAggregates] = await attachVendorAggregates(req.storeId!, [data], ownerId);
+  const [withAggregates] = await attachVendorAggregates(req.storeIds!, [data], ownerId);
   res.json({ data: withAggregates });
 }
 
@@ -98,7 +95,7 @@ export async function createVendor(req: Request, res: Response) {
 
   const { data, error } = await supabase
     .from("vendors")
-    .insert({ ...parsed.data, store_id: req.storeId!, created_by: req.userId! })
+    .insert({ ...parsed.data, store_id: req.accountId!, created_by: req.userId! })
     .select("*")
     .single();
 
@@ -114,7 +111,7 @@ export async function updateVendor(req: Request, res: Response) {
     .from("vendors")
     .select("created_by")
     .eq("id", req.params.id)
-    .eq("store_id", req.storeId!)
+    .eq("store_id", req.accountId!)
     .maybeSingle();
   if (existingError) throw new ApiError(500, existingError.message);
   if (!existing) throw new ApiError(404, "Supplier not found");
@@ -124,7 +121,7 @@ export async function updateVendor(req: Request, res: Response) {
     .from("vendors")
     .update(parsed.data)
     .eq("id", req.params.id)
-    .eq("store_id", req.storeId!)
+    .eq("store_id", req.accountId!)
     .select("*")
     .maybeSingle();
 
@@ -138,7 +135,7 @@ export async function deleteVendor(req: Request, res: Response) {
     .from("vendors")
     .select("created_by")
     .eq("id", req.params.id)
-    .eq("store_id", req.storeId!)
+    .eq("store_id", req.accountId!)
     .maybeSingle();
   if (existingError) throw new ApiError(500, existingError.message);
   if (!existing) throw new ApiError(404, "Supplier not found");
@@ -147,7 +144,6 @@ export async function deleteVendor(req: Request, res: Response) {
   const { count, error: countError } = await supabase
     .from("invoices")
     .select("id", { count: "exact", head: true })
-    .eq("store_id", req.storeId!)
     .eq("vendor_id", req.params.id);
   if (countError) throw new ApiError(500, countError.message);
   if ((count ?? 0) > 0) {
@@ -161,7 +157,7 @@ export async function deleteVendor(req: Request, res: Response) {
     .from("vendors")
     .delete()
     .eq("id", req.params.id)
-    .eq("store_id", req.storeId!);
+    .eq("store_id", req.accountId!);
 
   if (error) throw new ApiError(500, error.message);
   res.status(204).send();

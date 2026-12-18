@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
+import { notify } from "./notifications";
 
 export const PLANS = {
   starter: { name: "Starter", scans: 90, amountCents: 1999 },
@@ -263,6 +264,7 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
   }
 
   const lotId = await consumeScan(storeId);
+  if (lotId) void warnLowScans(storeId);
   if (!lotId) {
     throw new ApiError(
       402,
@@ -272,6 +274,29 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
     );
   }
   return { skipped: false, lotId };
+}
+
+const LOW_SCANS = 10;
+
+/** Once, when the last 10 scans are reached. Never holds up or breaks a scan. */
+async function warnLowScans(storeId: string): Promise<void> {
+  try {
+    const balances = await scanBalances(storeId);
+    if (balances.plan + balances.topup !== LOW_SCANS) return;
+    const { data, error } = await supabase.from("store_members").select("user_id").eq("store_id", storeId).eq("role", "owner");
+    if (error) throw new Error(error.message);
+    await notify({
+      kind: "low_scans",
+      userIds: (data ?? []).map((row) => row.user_id as string),
+      storeId,
+      title: `${LOW_SCANS} scans left`,
+      body: "Add scans or move to a larger plan so nobody gets stuck during a delivery.",
+      target: { screen: "plan" },
+      key: `low_scans:${storeId}:${new Date().toISOString().slice(0, 10)}`,
+    });
+  } catch (error) {
+    console.error("Could not warn about low scans", error instanceof Error ? error.message : error);
+  }
 }
 
 async function consumeScan(storeId: string): Promise<string | null> {

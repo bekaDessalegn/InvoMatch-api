@@ -44,6 +44,11 @@ export const env = {
 
   publicBaseUrl: optional("PUBLIC_BASE_URL", "http://localhost:4000"),
 
+  // The service account file from Firebase (Project settings > Service
+  // accounts), pasted as it is or as base64. Push notifications stay off
+  // without it; the inbox in the app still works.
+  firebaseServiceAccount: optional("FIREBASE_SERVICE_ACCOUNT", ""),
+
   stripeSecretKey: optional("STRIPE_SECRET_KEY", ""),
   stripeWebhookSecret: optional("STRIPE_WEBHOOK_SECRET", ""),
   stripePriceStarter: optional("STRIPE_PRICE_STARTER", ""),

@@ -10,6 +10,7 @@ import {
   patchAdminStoreSubscription,
   postAdminScanAdjustment,
 } from "../controllers/admin.controller";
+import { listAnnouncements, previewAnnouncement, sendAnnouncement } from "../controllers/announcements.controller";
 import { asyncHandler } from "../middleware/asyncHandler";
 import { authenticate } from "../middleware/auth";
 import { requirePlatformAdmin } from "../middleware/platformAdmin";
@@ -25,3 +26,6 @@ adminRouter.get("/stores", asyncHandler(listAdminStores));
 adminRouter.get("/stores/:id", asyncHandler(getAdminStore));
 adminRouter.patch("/stores/:id/subscription", asyncHandler(patchAdminStoreSubscription));
 adminRouter.post("/stores/:id/scans", asyncHandler(postAdminScanAdjustment));
+adminRouter.get("/announcements", asyncHandler(listAnnouncements));
+adminRouter.post("/announcements/preview", asyncHandler(previewAnnouncement));
+adminRouter.post("/announcements", asyncHandler(sendAnnouncement));

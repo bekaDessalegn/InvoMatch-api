@@ -3,6 +3,8 @@ import { z } from "zod";
 
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
+import { useStore } from "../middleware/auth";
+import { syncMissingCredit } from "../services/credits";
 import { signStoragePath } from "../services/storage";
 import { sortDeliveryLineItems } from "../utils/order";
 import { assertCanEdit, isManager, ownedInvoiceIds, withCreatorNames } from "../utils/access";
@@ -26,7 +28,7 @@ const upsertDeliveryLineItemSchema = z.object({
 });
 
 const DELIVERY_SELECT =
-  "*, invoices(invoice_number, vendor_id, created_by, vendors(name)), delivery_line_items(*, invoice_line_items(raw_name, quantity, unit_price, created_at))";
+  "*, invoices(invoice_number, vendor_id, created_by, vendors(name)), delivery_line_items(*, invoice_line_items(raw_name, quantity, unit_price, created_at, items(canonical_name)))";
 
 /** Replaces each delivery's stored photo paths with short-lived signed URLs. */
 async function signDeliveryPhotos<T extends { photo_paths: string[] }>(
@@ -43,7 +45,7 @@ async function signDeliveryPhotos<T extends { photo_paths: string[] }>(
 /** Status from corrected quantities, and write it back when the stored value is stale. */
 async function withRolledUpStatus<
   T extends { id: string; status: string; delivery_line_items?: DeliveryLineForStatus[] | null },
->(storeId: string, deliveries: T[]): Promise<T[]> {
+>(deliveries: T[]): Promise<T[]> {
   const stale: { id: string; status: string }[] = [];
   const next = deliveries.map((delivery) => {
     const status = rollupDeliveryStatus(delivery.delivery_line_items, delivery.status);
@@ -53,7 +55,7 @@ async function withRolledUpStatus<
 
   await Promise.all(
     stale.map((row) =>
-      supabase.from("deliveries").update({ status: row.status }).eq("id", row.id).eq("store_id", storeId)
+      supabase.from("deliveries").update({ status: row.status }).eq("id", row.id)
     )
   );
   return next;
@@ -71,7 +73,7 @@ export async function listDeliveries(req: Request, res: Response) {
   let query = supabase
     .from("deliveries")
     .select(DELIVERY_SELECT)
-    .eq("store_id", req.storeId!)
+    .in("store_id", req.storeIds!)
     .order("created_at", { ascending: false });
 
   if (req.query.status) {
@@ -81,7 +83,7 @@ export async function listDeliveries(req: Request, res: Response) {
     query = query.eq("invoice_id", req.query.invoice_id as string);
   }
   if (!isManager(req.storeRole)) {
-    const invoiceIds = await ownedInvoiceIds(req.storeId!, req.userId!);
+    const invoiceIds = await ownedInvoiceIds(req.storeIds!, req.userId!);
     query =
       invoiceIds.length === 0
         ? query.eq("created_by", req.userId!)
@@ -90,7 +92,7 @@ export async function listDeliveries(req: Request, res: Response) {
 
   const { data, error } = await query;
   if (error) throw new ApiError(500, error.message);
-  const signed = await withRolledUpStatus(req.storeId!, await signDeliveryPhotos(data ?? []));
+  const signed = await withRolledUpStatus(await signDeliveryPhotos(data ?? []));
   const named = await withCreatorNames(signed);
   res.json({
     data: named.map((delivery) => ({
@@ -111,7 +113,7 @@ export async function getDelivery(req: Request, res: Response) {
   if (error) throw new ApiError(500, error.message);
   if (!data) throw new ApiError(404, "Delivery not found");
   if (!canViewDelivery(req, data)) throw new ApiError(404, "Delivery not found");
-  const [withSignedPhoto] = await withRolledUpStatus(req.storeId!, await signDeliveryPhotos([data]));
+  const [withSignedPhoto] = await withRolledUpStatus(await signDeliveryPhotos([data]));
   const [named] = await withCreatorNames(withSignedPhoto ? [withSignedPhoto] : []);
   res.json({
     data: {
@@ -127,12 +129,12 @@ export async function createDelivery(req: Request, res: Response) {
 
   const { data: invoice, error: invoiceError } = await supabase
     .from("invoices")
-    .select("id, created_by")
+    .select("id, created_by, store_id")
     .eq("id", parsed.data.invoice_id)
-    .eq("store_id", req.storeId!)
     .maybeSingle();
   if (invoiceError) throw new ApiError(500, invoiceError.message);
   if (!invoice) throw new ApiError(404, "Invoice not found");
+  useStore(req, invoice.store_id as string, "Invoice not found");
   assertCanEdit(req, invoice.created_by);
 
   const { data, error } = await supabase
@@ -176,7 +178,7 @@ export async function updateDelivery(req: Request, res: Response) {
 export async function deleteDelivery(req: Request, res: Response) {
   const { data: existing, error: existingError } = await supabase
     .from("deliveries")
-    .select("created_by")
+    .select("created_by, invoice_id")
     .eq("id", req.params.id)
     .eq("store_id", req.storeId!)
     .maybeSingle();
@@ -191,6 +193,7 @@ export async function deleteDelivery(req: Request, res: Response) {
     .eq("store_id", req.storeId!);
 
   if (error) throw new ApiError(500, error.message);
+  await syncMissingCredit(existing.invoice_id as string);
   res.status(204).send();
 }
 
@@ -202,7 +205,7 @@ export async function upsertDeliveryLineItems(req: Request, res: Response) {
   // Confirm the delivery belongs to this store before writing to it.
   const { data: delivery, error: deliveryError } = await supabase
     .from("deliveries")
-    .select("id, created_by")
+    .select("id, created_by, invoice_id")
     .eq("id", req.params.id)
     .eq("store_id", req.storeId!)
     .maybeSingle();
@@ -244,6 +247,7 @@ export async function upsertDeliveryLineItems(req: Request, res: Response) {
     .eq("id", req.params.id)
     .eq("store_id", req.storeId!);
   if (statusError) throw new ApiError(500, statusError.message);
+  await syncMissingCredit(delivery.invoice_id as string);
 
   res.json({ data, status: overallStatus });
 }

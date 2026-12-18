@@ -37,7 +37,7 @@ export async function getAdminOverview(_req: Request, res: Response) {
   const [{ data: settings, error: settingsError }, { data: stores, error: storesError }, { count, error: scanError }] =
     await Promise.all([
       supabase.from("platform_settings").select("subscription_mode, trial_mode").eq("id", 1).single(),
-      supabase.from("stores").select("id, subscription_status, subscription_plan, subscription_override, trial_ends_at"),
+      supabase.from("stores").select("id, account_id, subscription_status, subscription_plan, subscription_override, trial_ends_at"),
       supabase
         .from("scan_ledger")
         .select("id", { count: "exact", head: true })
@@ -48,7 +48,9 @@ export async function getAdminOverview(_req: Request, res: Response) {
   if (storesError) throw new ApiError(500, storesError.message);
   if (scanError) throw new ApiError(500, scanError.message);
 
-  const rows = stores ?? [];
+  // The plan lives on an owner's first store, so count accounts, not stores.
+  const all = stores ?? [];
+  const rows = all.filter((store) => store.id === store.account_id);
   const people = await listPeople();
   const platformOn = Boolean(settings.subscription_mode);
   res.json({
@@ -56,7 +58,8 @@ export async function getAdminOverview(_req: Request, res: Response) {
       subscription_mode: platformOn,
       trial_mode: Boolean(settings.trial_mode),
       on_trial: rows.filter((store) => inTrial(store as Parameters<typeof inTrial>[0])).length,
-      stores: rows.length,
+      stores: all.length,
+      accounts: rows.length,
       paying: rows.filter((store) => store.subscription_status === "active" && store.subscription_plan).length,
       scans_this_month: count ?? 0,
       users: people.length,
@@ -90,7 +93,7 @@ export async function listAdminStores(_req: Request, res: Response) {
       supabase.from("platform_settings").select("subscription_mode").eq("id", 1).single(),
       supabase
         .from("stores")
-        .select("id, name, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at")
+        .select("id, account_id, name, archived_at, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at")
         .order("created_at", { ascending: false }),
       supabase.from("store_members").select("store_id, user_id, role").eq("role", "owner"),
       supabase.from("user_profiles").select("user_id, email, full_name"),
@@ -105,12 +108,16 @@ export async function listAdminStores(_req: Request, res: Response) {
   const ownerByStore = new Map((members ?? []).map((member) => [member.store_id as string, member.user_id as string]));
 
   const withBalances = await Promise.all(
-    (stores ?? []).map(async (store) => {
+    (stores ?? []).filter((store) => store.id === store.account_id).map(async (store) => {
       const balances = await scanBalances(store.id as string);
       const ownerId = ownerByStore.get(store.id as string);
       const owner = ownerId ? profileByUser.get(ownerId) : undefined;
       return {
         ...store,
+        // Other stores of the same owner. They share this plan and its scans.
+        other_stores: (stores ?? [])
+          .filter((other) => other.account_id === store.id && other.id !== store.id)
+          .map((other) => ({ id: other.id, name: other.name, archived: !!other.archived_at })),
         in_trial: inTrial(store as Parameters<typeof inTrial>[0]),
         owner_name: (owner?.full_name as string | undefined) ?? null,
         owner_email: (owner?.email as string | undefined) ?? null,
@@ -135,7 +142,7 @@ export async function getAdminStore(req: Request, res: Response) {
         .select("id, name, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at, stripe_customer_id")
         .eq("id", storeId)
         .maybeSingle(),
-      supabase.from("store_members").select("user_id, role, created_at").eq("store_id", storeId),
+      supabase.from("store_members").select("user_id, role, created_at, stores!inner(account_id)").eq("stores.account_id", storeId),
       supabase
         .from("scan_ledger")
         .select("id, delta, reason, note, created_at")
@@ -176,7 +183,7 @@ export async function getAdminStore(req: Request, res: Response) {
         trial_scans_remaining: balances.trial,
         scans_remaining: balances.plan + balances.topup + balances.trial,
       },
-      members: (members ?? []).map((member) => {
+      members: [...new Map((members ?? []).map((member) => [member.user_id as string, member])).values()].map((member) => {
         const profile = profileByUser.get(member.user_id as string);
         return {
           user_id: member.user_id,
@@ -231,13 +238,20 @@ async function listPeople() {
     listAuthUsers(),
     supabase.from("store_members").select("user_id, store_id, role"),
     supabase.from("user_profiles").select("user_id, email, full_name"),
-    supabase.from("stores").select("id, name"),
+    supabase.from("stores").select("id, account_id, name"),
   ]);
   if (membersResult.error) throw new ApiError(500, membersResult.error.message);
   if (profilesResult.error) throw new ApiError(500, profilesResult.error.message);
   if (storesResult.error) throw new ApiError(500, storesResult.error.message);
 
-  const memberByUser = new Map((membersResult.data ?? []).map((member) => [member.user_id as string, member]));
+  // Someone can open several stores of one owner. Show the owner's first.
+  const accountOf = new Map((storesResult.data ?? []).map((store) => [store.id as string, store.account_id as string]));
+  const memberByUser = new Map(
+    (membersResult.data ?? []).map((member) => [
+      member.user_id as string,
+      { ...member, store_id: accountOf.get(member.store_id as string) ?? member.store_id },
+    ]),
+  );
   const profileByUser = new Map((profilesResult.data ?? []).map((profile) => [profile.user_id as string, profile]));
   const storeNameById = new Map((storesResult.data ?? []).map((store) => [store.id as string, store.name as string]));
 

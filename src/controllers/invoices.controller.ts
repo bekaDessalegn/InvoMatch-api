@@ -3,10 +3,16 @@ import { z } from "zod";
 
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
+import { categorizeItems } from "../services/categorize";
+import { syncMissingCredit } from "../services/credits";
+import { knownItem, loadCatalog, matchLine } from "../services/matching";
+import { notifyPrices } from "../services/notifications";
 import { signStoragePath } from "../services/storage";
+import { barcodeForms, barcodeKey } from "../utils/barcode";
+import { nameKey } from "../utils/productNames";
 import { sortByCreatedAt } from "../utils/order";
 import { assertCanChangeInvoice, assertCanEdit, creatorScope, withCreatorNames } from "../utils/access";
-import { rollupDeliveryStatus } from "../utils/deliveryStatus";
+import { type DeliveryLineForStatus, rollupDeliveryStatus } from "../utils/deliveryStatus";
 import { inferPackQuantity } from "../utils/packQuantity";
 
 const lineItemSchema = z.object({
@@ -16,6 +22,11 @@ const lineItemSchema = z.object({
   quantity: z.number(),
   unit_price: z.number(),
   pack_quantity: z.number().positive().nullable().optional(),
+  // Older versions of the app send none of these.
+  item_id: z.string().uuid().nullable().optional(),
+  is_new_item: z.boolean().optional(),
+  category: z.string().max(40).nullable().optional(),
+  barcode: z.string().max(40).nullable().optional(),
 });
 
 const createInvoiceSchema = z.object({
@@ -42,6 +53,8 @@ const updateInvoiceSchema = z.object({
   line_items: z.array(lineItemSchema).min(1).optional(),
 });
 
+const INVOICE_SELECT = "*, vendors(name), invoice_line_items(*, items(canonical_name, category))";
+
 /** Replaces each invoice's stored photo paths with short-lived signed URLs. */
 async function signInvoicePhotos<T extends { photo_paths: string[] }>(
   invoices: T[]
@@ -61,24 +74,25 @@ async function signInvoicePhotos<T extends { photo_paths: string[] }>(
  * own isn't a success state, a verified delivery is.
  */
 async function attachDeliveryStatus<T extends { id: string }>(
-  storeId: string,
   invoices: T[]
 ): Promise<(T & { delivery_status: string | null })[]> {
   if (invoices.length === 0) return [];
 
-  const { data: deliveries, error } = await supabase
-    .from("deliveries")
-    .select("id, invoice_id, status, created_at, delivery_line_items(confirmed_quantity, invoice_line_items(quantity))")
-    .eq("store_id", storeId)
-    .in(
-      "invoice_id",
-      invoices.map((inv) => inv.id)
-    )
-    .order("created_at", { ascending: false });
-  if (error) throw new ApiError(500, error.message);
+  type Row = { id: string; invoice_id: string; status: string; created_at: string; delivery_line_items: DeliveryLineForStatus[] | null };
+  const deliveries: Row[] = [];
+  // A long list of ids does not fit in one address, so ask in groups.
+  for (let from = 0; from < invoices.length; from += 100) {
+    const { data, error } = await supabase
+      .from("deliveries")
+      .select("id, invoice_id, status, created_at, delivery_line_items(confirmed_quantity, invoice_line_items(quantity))")
+      .in("invoice_id", invoices.slice(from, from + 100).map((inv) => inv.id))
+      .order("created_at", { ascending: false });
+    if (error) throw new ApiError(500, error.message);
+    deliveries.push(...((data ?? []) as unknown as Row[]));
+  }
 
-  const latestByInvoice = new Map<string, NonNullable<typeof deliveries>[number]>();
-  for (const delivery of deliveries ?? []) {
+  const latestByInvoice = new Map<string, Row>();
+  for (const delivery of deliveries) {
     if (!latestByInvoice.has(delivery.invoice_id)) latestByInvoice.set(delivery.invoice_id, delivery);
   }
 
@@ -92,7 +106,7 @@ async function attachDeliveryStatus<T extends { id: string }>(
 
   await Promise.all(
     stale.map((row) =>
-      supabase.from("deliveries").update({ status: row.status }).eq("id", row.id).eq("store_id", storeId)
+      supabase.from("deliveries").update({ status: row.status }).eq("id", row.id)
     )
   );
 
@@ -103,7 +117,7 @@ export async function listInvoices(req: Request, res: Response) {
   let query = supabase
     .from("invoices")
     .select("*, vendors(name)")
-    .eq("store_id", req.storeId!)
+    .in("store_id", req.storeIds!)
     .order("created_at", { ascending: false });
 
   if (req.query.vendor_id) {
@@ -118,13 +132,13 @@ export async function listInvoices(req: Request, res: Response) {
   const { data, error } = await query;
   if (error) throw new ApiError(500, error.message);
   const withPhotos = await signInvoicePhotos(data ?? []);
-  res.json({ data: await attachDeliveryStatus(req.storeId!, await withCreatorNames(withPhotos)) });
+  res.json({ data: await attachDeliveryStatus(await withCreatorNames(withPhotos)) });
 }
 
 export async function getInvoice(req: Request, res: Response) {
   const { data, error } = await supabase
     .from("invoices")
-    .select("*, vendors(name), invoice_line_items(*)")
+    .select(INVOICE_SELECT)
     .eq("id", req.params.id)
     .eq("store_id", req.storeId!)
     .maybeSingle();
@@ -138,9 +152,73 @@ export async function getInvoice(req: Request, res: Response) {
     invoice_line_items: sortByCreatedAt(data.invoice_line_items),
   };
   const [withSignedPhoto] = await signInvoicePhotos([ordered]);
-  const [withDeliveryStatus] = await attachDeliveryStatus(req.storeId!, [withSignedPhoto]);
+  const [withDeliveryStatus] = await attachDeliveryStatus([withSignedPhoto]);
   const [named] = await withCreatorNames([withDeliveryStatus]);
-  res.json({ data: named });
+  res.json({ data: { ...named, invoice_line_items: await withBarcodes(ordered.invoice_line_items) } });
+}
+
+/** Every barcode known for each line's product, for checking a delivery by scanning. */
+async function withBarcodes<T extends { item_id: string | null; barcode: string | null }>(lines: T[]) {
+  const itemIds = [...new Set(lines.flatMap((line) => (line.item_id ? [line.item_id] : [])))];
+  const { data, error } =
+    itemIds.length === 0
+      ? { data: [], error: null }
+      : await supabase.from("item_barcodes").select("item_id, barcode").in("item_id", itemIds);
+  if (error) throw new ApiError(500, error.message);
+  return lines.map((line) => ({
+    ...line,
+    barcodes: [
+      ...new Set([
+        ...(data ?? []).filter((row) => row.item_id === line.item_id).map((row) => row.barcode as string),
+        ...(line.barcode ? [line.barcode] : []),
+      ]),
+    ],
+  }));
+}
+
+const matchSchema = z.object({
+  vendor_id: z.string().uuid().nullable().optional(),
+  lines: z.array(lineItemSchema.pick({ raw_name: true, barcode: true, item_id: true, is_new_item: true })).max(500),
+});
+
+/** POST /invoices/match — which catalog item each line is, or might be. */
+export async function matchInvoiceLines(req: Request, res: Response) {
+  const parsed = matchSchema.safeParse(req.body);
+  if (!parsed.success) throw new ApiError(400, "Invalid lines", parsed.error.flatten());
+  const catalog = await loadCatalog(req.accountId!);
+  res.json({ data: parsed.data.lines.map((line) => matchLine(catalog, parsed.data.vendor_id ?? null, line)) });
+}
+
+const barcodeSchema = z.object({ invoice_line_item_id: z.string().uuid(), barcode: z.string() });
+
+/**
+ * POST /invoices/:id/barcodes — remembers which product a scanned barcode is,
+ * so the next delivery recognizes it.
+ */
+export async function learnBarcode(req: Request, res: Response) {
+  const parsed = barcodeSchema.safeParse(req.body);
+  const key = parsed.success ? barcodeKey(parsed.data.barcode) : null;
+  if (!parsed.success || !key) throw new ApiError(400, "That barcode can't be read. Try again.");
+  const { data: line, error } = await supabase
+    .from("invoice_line_items")
+    .select("item_id, invoices!inner(created_by)")
+    .eq("id", parsed.data.invoice_line_item_id)
+    .eq("invoice_id", req.params.id)
+    .eq("store_id", req.storeId!)
+    .maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  if (!line) throw new ApiError(404, "That item is not on this invoice");
+  assertCanEdit(req, (line.invoices as unknown as { created_by: string | null }).created_by);
+  // Drafts have no catalog item yet. The count still works, it is just not remembered.
+  if (line.item_id) await saveBarcode(req.accountId!, line.item_id as string, key);
+  res.status(204).send();
+}
+
+async function saveBarcode(accountId: string, itemId: string, barcode: string): Promise<void> {
+  const { error } = await supabase
+    .from("item_barcodes")
+    .upsert({ account_id: accountId, item_id: itemId, barcode }, { onConflict: "account_id,barcode" });
+  if (error) throw new ApiError(500, error.message);
 }
 
 export async function createInvoice(req: Request, res: Response) {
@@ -149,6 +227,8 @@ export async function createInvoice(req: Request, res: Response) {
 
   const { line_items, ...invoiceFields } = parsed.data;
   const storeId = req.storeId!;
+  await assertOwnVendor(req, invoiceFields.vendor_id);
+  await assertOwnItems(req, line_items);
 
   const { data: invoice, error: invoiceError } = await supabase
     .from("invoices")
@@ -166,6 +246,7 @@ export async function createInvoice(req: Request, res: Response) {
       quantity: li.quantity,
       unit_price: li.unit_price,
       pack_quantity: li.pack_quantity === undefined ? inferPackQuantity(li.raw_name) : li.pack_quantity,
+      ...matchFields(li),
       invoice_id: invoice.id,
       store_id: storeId,
       total_price: li.quantity * li.unit_price,
@@ -196,6 +277,8 @@ export async function updateInvoice(req: Request, res: Response) {
   await assertCanChangeInvoice(req, existing);
 
   const { line_items: lineItems, ...fields } = parsed.data;
+  if (fields.vendor_id) await assertOwnVendor(req, fields.vendor_id);
+  if (lineItems) await assertOwnItems(req, lineItems);
   if (Object.keys(fields).length > 0) {
     const { error } = await supabase.from("invoices").update(fields).eq("id", existing.id).eq("store_id", storeId);
     if (error) throw new ApiError(500, error.message);
@@ -218,11 +301,12 @@ export async function updateInvoice(req: Request, res: Response) {
       .single();
     if (freshError) throw new ApiError(500, freshError.message);
     await writePriceHistory(req, fresh);
+    await syncMissingCredit(existing.id as string);
   }
 
   const { data, error } = await supabase
     .from("invoices")
-    .select("*, vendors(name), invoice_line_items(*)")
+    .select(INVOICE_SELECT)
     .eq("id", existing.id)
     .eq("store_id", storeId)
     .single();
@@ -230,7 +314,7 @@ export async function updateInvoice(req: Request, res: Response) {
   const [withSignedPhoto] = await signInvoicePhotos([
     { ...data, invoice_line_items: sortByCreatedAt(data.invoice_line_items) },
   ]);
-  const [withDeliveryStatus] = await attachDeliveryStatus(storeId, [withSignedPhoto]);
+  const [withDeliveryStatus] = await attachDeliveryStatus([withSignedPhoto]);
   res.json({ data: withDeliveryStatus });
 }
 
@@ -246,9 +330,38 @@ export async function deleteInvoice(req: Request, res: Response) {
   if (!existing) throw new ApiError(404, "Invoice not found");
   await assertCanChangeInvoice(req, existing);
 
+  // Nothing left to ask the supplier about. Closed credits keep their record.
+  const { error: creditError } = await supabase.from("credits").delete().eq("invoice_id", existing.id).eq("status", "open");
+  if (creditError) throw new ApiError(500, creditError.message);
   const { error } = await supabase.from("invoices").delete().eq("id", existing.id).eq("store_id", storeId);
   if (error) throw new ApiError(500, error.message);
   res.status(204).send();
+}
+
+/** Only what the app sent, so an older version never clears a match by accident. */
+function matchFields(line: z.infer<typeof lineItemSchema>) {
+  return {
+    ...(line.item_id !== undefined ? { item_id: line.item_id } : {}),
+    ...(line.is_new_item !== undefined ? { is_new_item: line.is_new_item } : {}),
+    ...(line.category !== undefined ? { category: line.category } : {}),
+    ...(line.barcode !== undefined ? { barcode: barcodeKey(line.barcode) } : {}),
+  };
+}
+
+async function assertOwnVendor(req: Request, vendorId: string): Promise<void> {
+  const { data, error } = await supabase.from("vendors").select("id").eq("id", vendorId).eq("store_id", req.accountId!).maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  if (!data) throw new ApiError(400, "That supplier does not exist");
+}
+
+async function assertOwnItems(req: Request, lines: z.infer<typeof lineItemSchema>[]): Promise<void> {
+  const ids = [...new Set(lines.flatMap((line) => (line.item_id ? [line.item_id] : [])))];
+  for (let from = 0; from < ids.length; from += 100) {
+    const part = ids.slice(from, from + 100);
+    const { data, error } = await supabase.from("items").select("id").in("id", part).eq("store_id", req.accountId!);
+    if (error) throw new ApiError(500, error.message);
+    if ((data ?? []).length !== part.length) throw new ApiError(400, "That item is not in your catalog");
+  }
 }
 
 async function replaceInvoiceLines(
@@ -258,10 +371,11 @@ async function replaceInvoiceLines(
 ) {
   const { data: existing, error } = await supabase
     .from("invoice_line_items")
-    .select("id")
+    .select("id, raw_name")
     .eq("invoice_id", invoiceId)
     .eq("store_id", storeId);
   if (error) throw new ApiError(500, error.message);
+  const names = new Map((existing ?? []).map((row) => [row.id as string, row.raw_name as string]));
 
   const keep = new Set(lineItems.flatMap((line) => (line.id ? [line.id] : [])));
   const remove = (existing ?? []).map((row) => row.id as string).filter((id) => !keep.has(id));
@@ -278,6 +392,9 @@ async function replaceInvoiceLines(
       unit_price: line.unit_price,
       pack_quantity: line.pack_quantity === undefined ? inferPackQuantity(line.raw_name) : line.pack_quantity,
       total_price: line.quantity * line.unit_price,
+      ...matchFields(line),
+      // A renamed line is another product unless the app says which one.
+      ...(line.item_id === undefined && line.id && names.get(line.id) !== line.raw_name ? { item_id: null, vendor_item_id: null } : {}),
     };
     if (line.id && keep.has(line.id)) {
       const { error: updateError } = await supabase
@@ -327,148 +444,167 @@ export async function confirmInvoice(req: Request, res: Response) {
     .from("invoices")
     .update({ status: "confirmed" })
     .eq("id", invoice.id)
-    .select("*, vendors(name), invoice_line_items(*)")
+    .select(INVOICE_SELECT)
     .single();
   if (updateError) throw new ApiError(500, updateError.message);
+
+  void afterConfirm(req, invoice.id as string);
 
   const [withSignedPhoto] = await signInvoicePhotos([
     { ...confirmed, invoice_line_items: sortByCreatedAt(confirmed.invoice_line_items) },
   ]);
-  const [withDeliveryStatus] = await attachDeliveryStatus(storeId, [withSignedPhoto]);
+  const [withDeliveryStatus] = await attachDeliveryStatus([withSignedPhoto]);
   res.json({ data: withDeliveryStatus });
 }
 
+/** The person is not kept waiting for these, and a failure here never loses the invoice. */
+async function afterConfirm(req: Request, invoiceId: string): Promise<void> {
+  try {
+    await Promise.all([
+      categorizeItems(req.accountId!),
+      notifyPrices({ accountId: req.accountId!, storeId: req.storeId!, invoiceId, actorId: req.userId! }),
+    ]);
+  } catch (error) {
+    console.error("After-confirm work failed", error instanceof Error ? error.message : error);
+  }
+}
+
+interface SavedLine {
+  id: string;
+  raw_name: string;
+  unit_price: number;
+  vendor_item_id: string | null;
+  pack_quantity: number | null;
+  item_id: string | null;
+  is_new_item: boolean;
+  category: string | null;
+  barcode: string | null;
+}
+
+/**
+ * Links every line to a catalog item (finding or creating it), remembers what
+ * this supplier calls it and its barcode, and records the prices. Reads and
+ * writes in bulk: a wholesale invoice can have over 100 lines.
+ */
 async function writePriceHistory(
   req: Request,
-  invoice: {
-    id: string;
-    vendor_id: string;
-    invoice_date: string;
-    invoice_line_items?: { id: string; raw_name: string; unit_price: number; vendor_item_id: string | null; pack_quantity: number | null }[];
-  }
+  invoice: { id: string; vendor_id: string; invoice_date: string; invoice_line_items?: SavedLine[] }
 ) {
-  const storeId = req.storeId!;
-  const lineItems = invoice.invoice_line_items ?? [];
-  if (lineItems.length === 0) return;
+  const accountId = req.accountId!;
+  const lines = invoice.invoice_line_items ?? [];
+  if (lines.length === 0) return;
 
-  // Confirm used to do 4–6 Supabase round-trips *per line*. A 100-item
-  // wholesale invoice became hundreds of sequential HTTP calls. Batch
-  // instead: load existing catalog rows once, insert what's missing, then
-  // link lines and write price history in bulk.
-  {
-    const { data: existingItems, error: itemsError } = await supabase
-      .from("items")
-      .select("id, canonical_name")
-      .eq("store_id", storeId);
-    if (itemsError) throw new ApiError(500, itemsError.message);
-
-    const itemByName = new Map<string, string>();
-    for (const item of existingItems ?? []) {
-      itemByName.set(item.canonical_name.trim().toLowerCase(), item.id);
+  const catalog = await loadCatalog(accountId);
+  const itemByLine = new Map<string, string>();
+  const missing = new Map<string, { name: string; lines: SavedLine[] }>();
+  for (const line of lines) {
+    const item = knownItem(catalog, invoice.vendor_id, line);
+    if (item) {
+      itemByLine.set(line.id, item.id);
+      continue;
     }
-
-    const missingItemNames: string[] = [];
-    const queuedItemNames = new Set<string>();
-    for (const line of lineItems) {
-      const key = line.raw_name.trim().toLowerCase();
-      if (!itemByName.has(key) && !queuedItemNames.has(key)) {
-        queuedItemNames.add(key);
-        missingItemNames.push(line.raw_name.trim() || line.raw_name);
-      }
-    }
-
-    if (missingItemNames.length > 0) {
-      const { data: createdItems, error: createItemsError } = await supabase
-        .from("items")
-        .insert(missingItemNames.map((canonical_name) => ({
-          store_id: storeId,
-          canonical_name,
-          created_by: req.userId!,
-        })))
-        .select("id, canonical_name");
-      if (createItemsError) throw new ApiError(500, createItemsError.message);
-      for (const item of createdItems ?? []) {
-        itemByName.set(item.canonical_name.trim().toLowerCase(), item.id);
-      }
-    }
-
-    const { data: existingVendorItems, error: visError } = await supabase
-      .from("vendor_items")
-      .select("id, item_id")
-      .eq("store_id", storeId)
-      .eq("vendor_id", invoice.vendor_id);
-    if (visError) throw new ApiError(500, visError.message);
-
-    const vendorItemByItemId = new Map<string, string>();
-    for (const vi of existingVendorItems ?? []) {
-      vendorItemByItemId.set(vi.item_id, vi.id);
-    }
-
-    const missingVendorItems: { store_id: string; vendor_id: string; item_id: string; vendor_description: string }[] = [];
-    const queuedVendorItems = new Set<string>();
-    for (const line of lineItems) {
-      const itemId = itemByName.get(line.raw_name.trim().toLowerCase());
-      if (!itemId) throw new ApiError(500, `Couldn't match catalog item for "${line.raw_name}".`);
-      if (!vendorItemByItemId.has(itemId) && !queuedVendorItems.has(itemId)) {
-        queuedVendorItems.add(itemId);
-        missingVendorItems.push({
-          store_id: storeId,
-          vendor_id: invoice.vendor_id,
-          item_id: itemId,
-          vendor_description: line.raw_name,
-        });
-      }
-    }
-
-    if (missingVendorItems.length > 0) {
-      const { data: createdVis, error: createViError } = await supabase
-        .from("vendor_items")
-        .insert(missingVendorItems)
-        .select("id, item_id");
-      if (createViError) throw new ApiError(500, createViError.message);
-      for (const vi of createdVis ?? []) {
-        vendorItemByItemId.set(vi.item_id, vi.id);
-      }
-    }
-
-    const lineIdsByVendorItem = new Map<string, string[]>();
-    const priceRows: {
-      store_id: string;
-      item_id: string;
-      vendor_id: string;
-      invoice_id: string;
-      price: number;
-      pack_quantity: number | null;
-      recorded_at: string;
-    }[] = [];
-
-    for (const line of lineItems) {
-      const itemId = itemByName.get(line.raw_name.trim().toLowerCase())!;
-      const vendorItemId = vendorItemByItemId.get(itemId);
-      if (!vendorItemId) throw new ApiError(500, `Couldn't link "${line.raw_name}" to this vendor.`);
-      const ids = lineIdsByVendorItem.get(vendorItemId) ?? [];
-      ids.push(line.id);
-      lineIdsByVendorItem.set(vendorItemId, ids);
-      priceRows.push({
-        store_id: storeId,
-        item_id: itemId,
-        vendor_id: invoice.vendor_id,
-        invoice_id: invoice.id,
-        price: line.unit_price,
-        pack_quantity: line.pack_quantity == null ? null : Number(line.pack_quantity),
-        recorded_at: invoice.invoice_date,
-      });
-    }
-
-    const linkResults = await Promise.all(
-      [...lineIdsByVendorItem.entries()].map(([vendorItemId, ids]) =>
-        supabase.from("invoice_line_items").update({ vendor_item_id: vendorItemId }).in("id", ids)
-      )
-    );
-    const linkError = linkResults.find((r) => r.error)?.error;
-    if (linkError) throw new ApiError(500, linkError.message);
-
-    const { error: priceError } = await supabase.from("price_history").insert(priceRows);
-    if (priceError) throw new ApiError(500, priceError.message);
+    const key = nameKey(line.raw_name);
+    const entry = missing.get(key) ?? { name: line.raw_name.trim() || line.raw_name, lines: [] };
+    entry.lines.push(line);
+    missing.set(key, entry);
   }
+
+  if (missing.size > 0) {
+    const entries = [...missing.values()];
+    const { data: created, error } = await supabase
+      .from("items")
+      .insert(
+        entries.map((entry) => ({
+          store_id: accountId,
+          canonical_name: entry.name,
+          category: entry.lines.find((line) => line.category)?.category ?? null,
+          created_by: req.userId!,
+        }))
+      )
+      .select("id, canonical_name");
+    if (error) throw new ApiError(500, error.message);
+    const idByName = new Map((created ?? []).map((row) => [row.canonical_name as string, row.id as string]));
+    for (const entry of entries) {
+      const id = idByName.get(entry.name);
+      if (!id) throw new ApiError(500, `Couldn't add "${entry.name}" to the catalog.`);
+      for (const line of entry.lines) itemByLine.set(line.id, id);
+    }
+  }
+
+  // The category shown on the review screen is the person's choice.
+  const moved = new Map<string, Set<string>>();
+  for (const line of lines) {
+    const itemId = itemByLine.get(line.id)!;
+    const known = catalog.byId.get(itemId);
+    if (!known || !line.category || line.category === known.category) continue;
+    moved.set(line.category, (moved.get(line.category) ?? new Set()).add(itemId));
+  }
+  for (const [category, ids] of moved) {
+    const { error } = await supabase.from("items").update({ category }).in("id", [...ids]).eq("store_id", accountId);
+    if (error) throw new ApiError(500, error.message);
+  }
+
+  const vendorItemFor = new Map<string, string>();
+  for (const row of catalog.vendorItems) {
+    if (row.vendor_id === invoice.vendor_id) vendorItemFor.set(`${row.item_id}:${nameKey(row.vendor_description)}`, row.id);
+  }
+  const toLink = new Map<string, { store_id: string; vendor_id: string; item_id: string; vendor_description: string }>();
+  for (const line of lines) {
+    const itemId = itemByLine.get(line.id)!;
+    const key = `${itemId}:${nameKey(line.raw_name)}`;
+    if (!vendorItemFor.has(key)) {
+      toLink.set(key, { store_id: accountId, vendor_id: invoice.vendor_id, item_id: itemId, vendor_description: line.raw_name });
+    }
+  }
+  if (toLink.size > 0) {
+    const { data, error } = await supabase
+      .from("vendor_items")
+      .insert([...toLink.values()])
+      .select("id, item_id, vendor_description");
+    if (error) throw new ApiError(500, error.message);
+    for (const row of data ?? []) vendorItemFor.set(`${row.item_id}:${nameKey(row.vendor_description as string)}`, row.id as string);
+  }
+
+  const barcodes = new Map<string, string>();
+  for (const line of lines) {
+    const key = barcodeKey(line.barcode);
+    if (key && !barcodeForms(key).some((form) => catalog.byBarcode.has(form))) barcodes.set(key, itemByLine.get(line.id)!);
+  }
+  if (barcodes.size > 0) {
+    const { error } = await supabase
+      .from("item_barcodes")
+      .upsert([...barcodes].map(([barcode, item_id]) => ({ account_id: accountId, item_id, barcode })), {
+        onConflict: "account_id,barcode",
+        ignoreDuplicates: true,
+      });
+    if (error) throw new ApiError(500, error.message);
+  }
+
+  const linesByLink = new Map<string, { item_id: string; vendor_item_id: string; ids: string[] }>();
+  for (const line of lines) {
+    const itemId = itemByLine.get(line.id)!;
+    const vendorItemId = vendorItemFor.get(`${itemId}:${nameKey(line.raw_name)}`);
+    if (!vendorItemId) throw new ApiError(500, `Couldn't link "${line.raw_name}" to this supplier.`);
+    const group = linesByLink.get(vendorItemId) ?? { item_id: itemId, vendor_item_id: vendorItemId, ids: [] };
+    group.ids.push(line.id);
+    linesByLink.set(vendorItemId, group);
+  }
+  const results = await Promise.all(
+    [...linesByLink.values()].map(({ ids, ...link }) => supabase.from("invoice_line_items").update(link).in("id", ids))
+  );
+  const linkError = results.find((result) => result.error)?.error;
+  if (linkError) throw new ApiError(500, linkError.message);
+
+  const { error: priceError } = await supabase.from("price_history").insert(
+    lines.map((line) => ({
+      store_id: req.storeId!,
+      item_id: itemByLine.get(line.id)!,
+      vendor_id: invoice.vendor_id,
+      invoice_id: invoice.id,
+      price: line.unit_price,
+      pack_quantity: line.pack_quantity == null ? null : Number(line.pack_quantity),
+      recorded_at: invoice.invoice_date,
+    }))
+  );
+  if (priceError) throw new ApiError(500, priceError.message);
 }

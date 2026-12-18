@@ -2,6 +2,7 @@ import type { Request } from "express";
 
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
+import { readAll } from "./page";
 
 export type StoreRole = "owner" | "admin" | "worker";
 
@@ -52,21 +53,18 @@ export function assertCanEdit(req: Request, createdBy: string | null | undefined
   }
 }
 
-export async function ownedInvoiceIds(storeId: string, userId: string): Promise<string[]> {
-  const { data, error } = await supabase
-    .from("invoices")
-    .select("id")
-    .eq("store_id", storeId)
-    .eq("created_by", userId);
-  if (error) throw new ApiError(500, error.message);
-  return (data ?? []).map((row) => row.id as string);
+export async function ownedInvoiceIds(storeIds: string[], userId: string): Promise<string[]> {
+  const rows = await readAll<{ id: string }>((from, to) =>
+    supabase.from("invoices").select("id").in("store_id", storeIds).eq("created_by", userId).order("id").range(from, to)
+  );
+  return rows.map((row) => row.id);
 }
 
-/** Vendors this worker created, plus vendors that appear on their invoices. */
-export async function visibleVendorIds(storeId: string, userId: string): Promise<string[]> {
+/** Suppliers this worker created, plus suppliers that appear on their invoices. */
+export async function visibleVendorIds(accountId: string, storeIds: string[], userId: string): Promise<string[]> {
   const [{ data: own, error: ownError }, { data: invoices, error: invoiceError }] = await Promise.all([
-    supabase.from("vendors").select("id").eq("store_id", storeId).eq("created_by", userId),
-    supabase.from("invoices").select("vendor_id").eq("store_id", storeId).eq("created_by", userId),
+    supabase.from("vendors").select("id").eq("store_id", accountId).eq("created_by", userId),
+    supabase.from("invoices").select("vendor_id").in("store_id", storeIds).eq("created_by", userId),
   ]);
   if (ownError) throw new ApiError(500, ownError.message);
   if (invoiceError) throw new ApiError(500, invoiceError.message);
@@ -79,34 +77,22 @@ export async function visibleVendorIds(storeId: string, userId: string): Promise
 }
 
 /** Items this worker created, plus items that appear on their invoices. */
-export async function visibleItemIds(storeId: string, userId: string): Promise<string[]> {
-  const [{ data: own, error: ownError }, { data: lines, error: linesError }] = await Promise.all([
-    supabase.from("items").select("id").eq("store_id", storeId).eq("created_by", userId),
-    supabase
-      .from("invoice_line_items")
-      .select("vendor_item_id, invoices!inner(created_by)")
-      .eq("store_id", storeId)
-      .eq("invoices.created_by", userId),
-  ]);
-  if (ownError) throw new ApiError(500, ownError.message);
-  if (linesError) throw new ApiError(500, linesError.message);
-
-  const vendorItemIds = [
-    ...new Set(
-      (lines ?? [])
-        .map((row) => row.vendor_item_id as string | null)
-        .filter((id): id is string => !!id)
+export async function visibleItemIds(accountId: string, storeIds: string[], userId: string): Promise<string[]> {
+  const [own, lines] = await Promise.all([
+    readAll<{ id: string }>((from, to) =>
+      supabase.from("items").select("id").eq("store_id", accountId).eq("created_by", userId).order("id").range(from, to)
     ),
-  ];
-
-  let linked: string[] = [];
-  if (vendorItemIds.length > 0) {
-    const { data, error } = await supabase.from("vendor_items").select("item_id").in("id", vendorItemIds);
-    if (error) throw new ApiError(500, error.message);
-    linked = (data ?? []).map((row) => row.item_id as string);
-  }
-
-  return [...new Set([...(own ?? []).map((row) => row.id as string), ...linked])];
+    readAll<{ item_id: string }>((from, to) =>
+      supabase
+        .from("price_history")
+        .select("item_id, invoices!inner(created_by)")
+        .in("store_id", storeIds)
+        .eq("invoices.created_by", userId)
+        .order("id")
+        .range(from, to)
+    ),
+  ]);
+  return [...new Set([...own.map((row) => row.id), ...lines.map((row) => row.item_id)])];
 }
 
 export async function creatorNameMap(userIds: (string | null | undefined)[]): Promise<Map<string, string>> {

@@ -32,28 +32,80 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
   next();
 }
 
+/** Loads the open stores a person can use, oldest first. Archived ones are left out. */
+export async function loadAccess(userId: string): Promise<{ accountId: string | null; access: Express.StoreAccess[] }> {
+  const { data, error } = await supabase
+    .from("store_members")
+    .select("role, stores!inner(id, name, account_id, archived_at, created_at)")
+    .eq("user_id", userId);
+  if (error) throw new ApiError(500, error.message);
+
+  type Row = {
+    role: Express.StoreAccess["role"];
+    stores: { id: string; name: string; account_id: string; archived_at: string | null; created_at: string };
+  };
+  const rows = (data ?? []) as unknown as Row[];
+  return {
+    accountId: rows[0]?.stores.account_id ?? null,
+    access: rows
+      .filter((row) => !row.stores.archived_at)
+      .sort((a, b) => a.stores.created_at.localeCompare(b.stores.created_at))
+      .map((row) => ({ id: row.stores.id, name: row.stores.name, role: row.role })),
+  };
+}
+
 /**
- * Looks up the authenticated user's store membership and attaches
- * storeId/storeRole to the request. Must run after `authenticate`.
- * Routes using this middleware return 403 for authenticated users who
- * haven't created/joined a store yet (they should hit POST /api/stores
- * first, which only requires `authenticate`).
+ * Works out which store the request is about. Must run after `authenticate`.
+ *
+ * The app sends `X-Store-Id` with a store id, or "all" to read every store
+ * at once. Older versions of the app send nothing and get the first store.
+ * People who have not created or joined a store yet get a 403.
  */
 export async function requireStore(req: Request, _res: Response, next: NextFunction): Promise<void> {
   if (!req.userId) throw new ApiError(401, "Authentication required");
 
-  const { data, error } = await supabase
-    .from("store_members")
-    .select("store_id, role")
-    .eq("user_id", req.userId)
-    .maybeSingle();
+  const { accountId, access } = await loadAccess(req.userId);
+  if (!accountId) throw new ApiError(403, "You don't belong to a store yet. Create one via POST /api/stores.");
+  if (access.length === 0) {
+    throw new ApiError(403, "The stores you could open have been closed. Ask the owner for access.", undefined, "store_access");
+  }
 
-  if (error) throw new ApiError(500, error.message);
-  if (!data) throw new ApiError(403, "You don't belong to a store yet. Create one via POST /api/stores.");
+  const asked = req.headers["x-store-id"];
+  const wanted = typeof asked === "string" ? asked.trim() : "";
+  const store = wanted && wanted !== "all" ? access.find((entry) => entry.id === wanted) : access[0];
+  if (!store) throw new ApiError(403, "You don't have access to that store.", undefined, "store_access");
 
-  req.storeId = data.store_id;
-  req.storeRole = data.role as "owner" | "admin" | "worker";
+  req.accountId = accountId;
+  req.access = access;
+  req.storeId = store.id;
+  req.storeRole = store.role;
+  req.storeIds = wanted === "all" ? access.map((entry) => entry.id) : [store.id];
   next();
+}
+
+/** Points the request at one store the person can open. */
+export function useStore(req: Request, storeId: string, notFound: string): void {
+  const store = req.access?.find((entry) => entry.id === storeId);
+  if (!store) throw new ApiError(404, notFound);
+  req.storeId = store.id;
+  req.storeRole = store.role;
+  req.storeIds = [store.id];
+}
+
+/**
+ * For routes about one record: the record decides the store, whichever store
+ * the app has open. A link from a notification then opens the right one.
+ */
+export function storeOf(table: "invoices" | "deliveries" | "credits", label: string) {
+  return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
+    const id = req.params.id as string;
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(404, `${label} not found`);
+    const { data, error } = await supabase.from(table).select("store_id").eq("id", id).maybeSingle();
+    if (error) throw new ApiError(500, error.message);
+    if (!data) throw new ApiError(404, `${label} not found`);
+    useStore(req, data.store_id as string, `${label} not found`);
+    next();
+  };
 }
 
 /** Owners and admins manage the team and see every record. Workers do not. */
@@ -61,5 +113,11 @@ export async function requireManager(req: Request, _res: Response, next: NextFun
   if (req.storeRole !== "owner" && req.storeRole !== "admin") {
     throw new ApiError(403, "Only an owner or admin can do that");
   }
+  next();
+}
+
+/** The plan, and closing or reopening a store, belong to the owner. */
+export async function requireOwner(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  if (req.storeRole !== "owner") throw new ApiError(403, "Only the owner can do that");
   next();
 }

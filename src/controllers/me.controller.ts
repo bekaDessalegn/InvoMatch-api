@@ -2,8 +2,11 @@ import type { Request, Response } from "express";
 
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
+import { loadAccess } from "../middleware/auth";
 import { billingSnapshot } from "../services/billing";
+import { accountStores } from "../services/priceBook";
 import { applyListedPrices, stripeReady } from "../services/stripeBilling";
+import { loadMargins } from "../utils/margins";
 
 /**
  * GET /api/me
@@ -13,30 +16,43 @@ import { applyListedPrices, stripeReady } from "../services/stripeBilling";
  * show the main app or the Create Store flow.
  */
 export async function getMe(req: Request, res: Response) {
-  const { data, error } = await supabase
-    .from("store_members")
-    .select("role, stores(id, name, subscription_status, subscription_plan, target_margin_percent, created_at)")
-    .eq("user_id", req.userId!)
-    .maybeSingle();
-
-  if (error) throw new ApiError(500, error.message);
-
-  const { data: profile, error: profileError } = await supabase
-    .from("user_profiles")
-    .select("full_name")
-    .eq("user_id", req.userId!)
-    .maybeSingle();
+  const [{ accountId, access }, { data: profile, error: profileError }] = await Promise.all([
+    loadAccess(req.userId!),
+    supabase.from("user_profiles").select("full_name").eq("user_id", req.userId!).maybeSingle(),
+  ]);
   if (profileError) throw new ApiError(500, profileError.message);
 
-  const store = data?.stores as { id?: string } | null;
-  const billing = store?.id
-    ? { ...(await applyListedPrices(await billingSnapshot(store.id))), stripe_ready: stripeReady() }
-    : null;
+  let store = null;
+  let stores: Record<string, unknown>[] = [];
+  let billing = null;
+  if (accountId && access.length > 0) {
+    const [{ data: rows, error }, margins, snapshot] = await Promise.all([
+      supabase
+        .from("stores")
+        .select("id, name, address, subscription_status, subscription_plan, created_at")
+        .in("id", access.map((entry) => entry.id)),
+      loadMargins(accountId),
+      billingSnapshot(accountId).then(applyListedPrices),
+    ]);
+    if (error) throw new ApiError(500, error.message);
+    const byId = new Map((rows ?? []).map((row) => [row.id as string, row]));
+    stores = access.map((entry) => ({
+      ...byId.get(entry.id),
+      target_margin_percent: margins.defaultFor(entry.id),
+      role: entry.role,
+    }));
+    // The store the app has open. One it can no longer use falls back to the first.
+    store = stores.find((entry) => entry.id === req.headers["x-store-id"]) ?? stores[0];
+    billing = { ...snapshot, stripe_ready: stripeReady() };
+  }
 
   res.json({
     data: {
       user: { id: req.userId, email: req.userEmail, full_name: profile?.full_name ?? null },
-      store: data ? { ...data.stores, role: data.role } : null,
+      store,
+      stores,
+      // Belongs to an account, but every store they could open was closed.
+      locked_out: !!accountId && access.length === 0,
       billing,
     },
   });
@@ -47,35 +63,38 @@ export async function getMe(req: Request, res: Response) {
  *
  * Removes the login. Invoices a staff member created stay on the store.
  * The owner can delete the account only when nobody else is on the team;
- * that also deletes the store. A Stripe subscription is not canceled here.
+ * that also deletes all of their stores. A Stripe subscription is not canceled here.
  */
 export async function deleteAccount(req: Request, res: Response) {
   const userId = req.userId!;
-  const { data: membership, error: memberError } = await supabase
+  const { data: memberships, error: memberError } = await supabase
     .from("store_members")
-    .select("store_id, role")
-    .eq("user_id", userId)
-    .maybeSingle();
+    .select("store_id, role, stores!inner(account_id)")
+    .eq("user_id", userId);
   if (memberError) throw new ApiError(500, memberError.message);
 
-  if (membership?.role === "owner") {
+  const owned = (memberships ?? []).find((row) => row.role === "owner");
+  if (owned) {
+    const accountId = (owned.stores as unknown as { account_id: string }).account_id;
+    const storeIds = (await accountStores(accountId)).map((store) => store.id);
     const { count, error: countError } = await supabase
       .from("store_members")
       .select("user_id", { count: "exact", head: true })
-      .eq("store_id", membership.store_id);
+      .in("store_id", storeIds)
+      .neq("user_id", userId);
     if (countError) throw new ApiError(500, countError.message);
-    if ((count ?? 0) > 1) {
+    if ((count ?? 0) > 0) {
       throw new ApiError(
         409,
         "Remove everyone else from the team first. The store needs an owner, so this account can't be deleted while other people still have access.",
       );
     }
-    const storeId = membership.store_id;
-    const { error: invoiceError } = await supabase.from("invoices").delete().eq("store_id", storeId);
+    const { error: invoiceError } = await supabase.from("invoices").delete().in("store_id", storeIds);
     if (invoiceError) throw new ApiError(500, invoiceError.message);
-    const { error: vendorError } = await supabase.from("vendors").delete().eq("store_id", storeId);
+    const { error: vendorError } = await supabase.from("vendors").delete().in("store_id", storeIds);
     if (vendorError) throw new ApiError(500, vendorError.message);
-    const { error: storeError } = await supabase.from("stores").delete().eq("id", storeId);
+    // The other stores belong to the first one and go with it.
+    const { error: storeError } = await supabase.from("stores").delete().eq("id", accountId);
     if (storeError) throw new ApiError(500, storeError.message);
   }
 

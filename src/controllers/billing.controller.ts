@@ -12,14 +12,14 @@ const checkoutSchema = z.object({
 
 /** GET /billing — plan, scan balances, and whether the paywall is on. */
 export async function getBilling(req: Request, res: Response) {
-  const snapshot = await applyListedPrices(await billingSnapshot(req.storeId!));
+  const snapshot = await applyListedPrices(await billingSnapshot(req.accountId!));
   res.json({ data: { ...snapshot, stripe_ready: stripeReady() } });
 }
 
 /** POST /billing/checkout — Stripe Checkout for a plan or a scan pack. */
 export async function postCheckout(req: Request, res: Response) {
-  if (req.storeRole !== "owner" && req.storeRole !== "admin") {
-    throw new ApiError(403, "Only an owner or admin can change the plan.");
+  if (req.storeRole !== "owner") {
+    throw new ApiError(403, "Only the owner can change the plan.");
   }
   const parsed = checkoutSchema.safeParse(req.body);
   if (!parsed.success || (!parsed.data.plan && !parsed.data.topup)) {
@@ -29,14 +29,14 @@ export async function postCheckout(req: Request, res: Response) {
     throw new ApiError(503, "Card checkout is not set up yet.");
   }
   if (parsed.data.topup) {
-    const snapshot = await billingSnapshot(req.storeId!);
+    const snapshot = await billingSnapshot(req.accountId!);
     if (snapshot.status !== "active" || !snapshot.plan) {
       throw new ApiError(402, "Choose a plan before buying extra scans.", undefined, "subscription_required");
     }
   }
 
   const url = await createCheckout({
-    storeId: req.storeId!,
+    storeId: req.accountId!,
     email: req.userEmail,
     plan: parsed.data.plan && isPlanId(parsed.data.plan) ? parsed.data.plan : undefined,
     topup: parsed.data.topup && isTopupId(parsed.data.topup) ? parsed.data.topup : undefined,
@@ -46,11 +46,11 @@ export async function postCheckout(req: Request, res: Response) {
 
 /** POST /billing/portal — Stripe page where the owner updates the card or cancels. */
 export async function postPortal(req: Request, res: Response) {
-  if (req.storeRole !== "owner" && req.storeRole !== "admin") {
-    throw new ApiError(403, "Only an owner or admin can manage billing.");
+  if (req.storeRole !== "owner") {
+    throw new ApiError(403, "Only the owner can manage billing.");
   }
   if (!stripeReady()) throw new ApiError(503, "Card checkout is not set up yet.");
-  const url = await createPortal(req.storeId!);
+  const url = await createPortal(req.accountId!);
   res.json({ data: { url } });
 }
 

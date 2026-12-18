@@ -1,13 +1,18 @@
 import { Router } from "express";
 
 import { adminRouter } from "./admin.routes";
+import { runNotificationJobs } from "../controllers/notifications.controller";
 import { billingRouter } from "./billing.routes";
+import { creditsRouter } from "./credits.routes";
 import { deliveriesRouter } from "./deliveries.routes";
 import { invitesRouter } from "./invites.routes";
 import { invoicesRouter } from "./invoices.routes";
 import { itemsRouter } from "./items.routes";
+import { marginsRouter } from "./margins.routes";
 import { meRouter } from "./me.routes";
+import { notificationsRouter } from "./notifications.routes";
 import { priceAlertsRouter } from "./priceAlerts.routes";
+import { savingsRouter } from "./savings.routes";
 import { storesRouter } from "./stores.routes";
 import { teamRouter } from "./team.routes";
 import { vendorsRouter } from "./vendors.routes";
@@ -30,3 +35,9 @@ apiRouter.use("/items", itemsRouter);
 apiRouter.use("/invoices", invoicesRouter);
 apiRouter.use("/deliveries", deliveriesRouter);
 apiRouter.use("/price-alerts", priceAlertsRouter);
+apiRouter.use("/margins", marginsRouter);
+apiRouter.use("/credits", creditsRouter);
+apiRouter.use("/savings", savingsRouter);
+
+apiRouter.use("/notifications", notificationsRouter);
+apiRouter.post("/jobs/notifications", runNotificationJobs);

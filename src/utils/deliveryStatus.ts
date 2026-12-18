@@ -24,7 +24,8 @@ export function matchStatusForQuantity(
 
 /**
  * Parent delivery status from the corrected quantities, not the status that
- * was stored when the photos were first analyzed.
+ * was stored when the photos were first analyzed. A count that is off but not
+ * zero is a discrepancy too: the delivery was checked, and something is owed.
  */
 export function rollupDeliveryStatus(
   lines: DeliveryLineForStatus[] | null | undefined,
@@ -41,7 +42,5 @@ export function rollupDeliveryStatus(
     return matchStatusForQuantity(expected, line.confirmed_quantity);
   });
 
-  if (statuses.includes("missing")) return "discrepancy";
-  if (statuses.every((status) => status === "matched")) return "verified";
-  return "pending";
+  return statuses.every((status) => status === "matched") ? "verified" : "discrepancy";
 }

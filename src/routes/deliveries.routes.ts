@@ -10,12 +10,16 @@ import {
   upsertDeliveryLineItems,
 } from "../controllers/deliveries.controller";
 import { asyncHandler } from "../middleware/asyncHandler";
-import { authenticate, requireStore } from "../middleware/auth";
+import { authenticate, requireStore, storeOf } from "../middleware/auth";
 import { uploadMultiple } from "../middleware/upload";
 
 export const deliveriesRouter = Router();
 
 deliveriesRouter.use(asyncHandler(authenticate), asyncHandler(requireStore));
+
+deliveriesRouter.use("/:id", (req, res, next) =>
+  req.params.id === "analyze" ? next() : asyncHandler(storeOf("deliveries", "Delivery"))(req, res, next),
+);
 
 deliveriesRouter.get("/", asyncHandler(listDeliveries));
 deliveriesRouter.get("/:id", asyncHandler(getDelivery));

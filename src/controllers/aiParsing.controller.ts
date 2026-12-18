@@ -7,6 +7,8 @@ import { signStoragePath, uploadToStorage } from "../services/storage";
 import { ApiError } from "../middleware/errorHandler";
 import { sortByCreatedAt } from "../utils/order";
 import { assertCanEdit } from "../utils/access";
+import { useStore } from "../middleware/auth";
+import { loadCatalog, matchLine } from "../services/matching";
 import { beginScan, refundScan } from "../services/billing";
 
 /**
@@ -33,7 +35,7 @@ export async function parseInvoice(req: Request, res: Response) {
   const firstFile = files[0]!;
 
   const storeId = req.storeId!;
-  const hold = await beginScan(storeId);
+  const hold = await beginScan(req.accountId!);
   let released = false;
   const release = async () => {
     if (released) return;
@@ -69,11 +71,13 @@ export async function parseInvoice(req: Request, res: Response) {
     const { data: vendors, error } = await supabase
       .from("vendors")
       .select("id, name")
-      .eq("store_id", storeId)
-      .ilike("name", result.vendorName);
+      .eq("store_id", req.accountId!)
+      .ilike("name", result.vendorName.replace(/[\\%_]/g, (c) => `\\${c}`));
     if (error) throw new ApiError(500, error.message);
     matchedVendor = vendors?.[0] ?? null;
   }
+
+  const catalog = await loadCatalog(req.accountId!);
 
   res.json({
     data: {
@@ -87,12 +91,20 @@ export async function parseInvoice(req: Request, res: Response) {
       },
       invoice_number: result.invoiceNumber,
       invoice_date: result.invoiceDate,
-      line_items: result.lineItems.map((li) => ({
-        raw_name: li.name,
-        quantity: li.quantity,
-        unit_price: li.unit_price,
-        pack_quantity: li.units_in_package,
-      })),
+      line_items: result.lineItems.map((li) => {
+        const match = matchLine(catalog, matchedVendor?.id ?? null, { raw_name: li.name, barcode: li.barcode });
+        return {
+          raw_name: li.name,
+          quantity: li.quantity,
+          unit_price: li.unit_price,
+          pack_quantity: li.units_in_package,
+          barcode: li.barcode,
+          category: match.item?.category ?? li.category,
+          item_id: match.item?.id ?? null,
+          items: match.item ? { canonical_name: match.item.canonical_name, category: match.item.category } : null,
+          suggestion: match.suggestion,
+        };
+      }),
       subtotal: result.subtotal,
       tax: result.tax,
       total: result.total,
@@ -118,16 +130,16 @@ export async function analyzeDelivery(req: Request, res: Response) {
   const invoiceId = req.body.invoice_id as string | undefined;
   if (!invoiceId) throw new ApiError(400, "Expected an 'invoice_id' field identifying which invoice to match against.");
 
-  const storeId = req.storeId!;
   const { data: invoice, error: invoiceError } = await supabase
     .from("invoices")
-    .select("id, created_by, invoice_line_items(id, raw_name, quantity, created_at)")
+    .select("id, store_id, created_by, invoice_line_items(id, raw_name, quantity, created_at)")
     .eq("id", invoiceId)
-    .eq("store_id", storeId)
     .maybeSingle();
 
   if (invoiceError) throw new ApiError(500, invoiceError.message);
   if (!invoice) throw new ApiError(404, "Invoice not found");
+  useStore(req, invoice.store_id as string, "Invoice not found");
+  const storeId = req.storeId!;
   assertCanEdit(req, invoice.created_by);
 
   const lineItems = sortByCreatedAt(
@@ -137,7 +149,7 @@ export async function analyzeDelivery(req: Request, res: Response) {
     throw new ApiError(400, "This invoice has no line items to match a delivery against.");
   }
 
-  const hold = await beginScan(storeId);
+  const hold = await beginScan(req.accountId!);
   let released = false;
   const release = async () => {
     if (released) return;

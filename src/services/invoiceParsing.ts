@@ -1,6 +1,8 @@
 import type Anthropic from "@anthropic-ai/sdk";
 
 import { anthropic, CLAUDE_MODEL } from "./anthropic";
+import { barcodeKey } from "../utils/barcode";
+import { CATEGORIES } from "../utils/categories";
 import { inferPackQuantity } from "../utils/packQuantity";
 
 export interface ParsedInvoiceLineItem {
@@ -8,6 +10,8 @@ export interface ParsedInvoiceLineItem {
   quantity: number;
   unit_price: number;
   units_in_package: number | null;
+  category: string | null;
+  barcode: string | null;
 }
 
 export interface ParsedInvoiceResult {
@@ -49,7 +53,7 @@ const invoiceTool: Anthropic.Tool = {
       line_items: {
         type: "array",
         description:
-          "Every billed product line from every page, in the exact top-to-bottom order printed on the invoice. Do not alphabetize or regroup. Skip barcodes, pallet IDs, headers, and $0.00 / out-of-stock rows.",
+          "Every billed product line from every page, in the exact top-to-bottom order printed on the invoice. Do not alphabetize or regroup. Skip pallet IDs, headers, and $0.00 / out-of-stock rows.",
         items: {
           type: "object",
           properties: {
@@ -64,6 +68,17 @@ const invoiceTool: Anthropic.Tool = {
               type: "number",
               description:
                 "How many individual retail units (cans, bottles, or items) are inside ONE priced package. If unit_price is the price of a single can, use 1. If unit_price is the price of a 12-can case, use 12. A line printed 4/6/12 OZ is 4 six-packs, so 24. Do not use the line quantity. Omit this when the package size is not printed.",
+            },
+            category: {
+              type: "string",
+              enum: [...CATEGORIES],
+              description:
+                "The store category this product belongs to. Non-alcoholic drinks are Drinks, except milk, which is Dairy. Use Other only when nothing fits.",
+            },
+            barcode: {
+              type: "string",
+              description:
+                "The UPC or barcode number printed for this line, digits only. Omit it when the line has none. Do not use the supplier's own item number.",
             },
           },
           required: ["name", "quantity", "unit_price"],
@@ -103,7 +118,8 @@ function extractionPrompt(fileCount: number, isPdf: boolean): string {
     "Carefully determine whether it actually is an invoice/receipt/packing slip. If yes, extract: " +
     "vendor name, invoice number, date, every billed product line with quantity and unit price, plus subtotal, tax, and total. " +
     "Rules for line items: include every product row with a quantity greater than 0, in the same top-to-bottom order it is printed, " +
-    "page 1 first; do not sort alphabetically, by price, or by quantity. Skip barcodes, UPC numbers, pallet IDs, " +
+    "page 1 first; do not sort alphabetically, by price, or by quantity. A barcode or UPC number is never a line of its own: " +
+    "put it in the barcode field of the product it belongs to. Skip pallet IDs, " +
     "headers, signatures, and out-of-stock / $0.00 total rows. If the invoice has Price, Discount, and Net columns, unit_price " +
     "must be the Net (what the store pays), not the pre-discount Price and not the line Total. " +
     "For each line, set units_in_package to the number of individual cans, bottles, or items inside the priced package " +
@@ -147,6 +163,8 @@ function parseToolInput(input: Record<string, unknown>): ParsedInvoiceResult {
               quantity: Number(li.quantity) || 0,
               unit_price: Number(li.unit_price) || 0,
               units_in_package: pack,
+              category: (CATEGORIES as readonly string[]).includes(String(li.category)) ? String(li.category) : null,
+              barcode: barcodeKey(li.barcode == null ? null : String(li.barcode)),
             };
           })
           .filter((li) => li.quantity > 0)
