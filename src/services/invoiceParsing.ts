@@ -58,16 +58,35 @@ const invoiceTool: Anthropic.Tool = {
           type: "object",
           properties: {
             name: { type: "string" },
-            quantity: { type: "number" },
+            quantity: {
+              type: "number",
+              description:
+                "How many priced packages the store bought or returned. On a Whls / Cases / Units / Net / Amount invoice this is the Cases column, never the Units column. On a single-unit credit, where there is no Cases column, this is the Units count.",
+            },
             unit_price: {
               type: "number",
               description:
-                "Price per unit the store actually pays. If the invoice has Price/Disc/Net columns, use Net — not the pre-discount Price and not the line Total.",
+                "Price of one priced package, what the store pays. If the invoice has Price/Disc/Net columns, use Net — not the pre-discount Price and not the line Total. On a Whls / Cases / Units / Net / Amount invoice, Net is the price of one case: never use Whls, and never multiply Units by Net. Credits and returns are negative.",
             },
             units_in_package: {
               type: "number",
               description:
-                "How many individual retail units (cans, bottles, or items) are inside ONE priced package. If unit_price is the price of a single can, use 1. If unit_price is the price of a 12-can case, use 12. A line printed 4/6/12 OZ is 4 six-packs, so 24. Do not use the line quantity. Omit this when the package size is not printed.",
+                "How many individual retail units (cans, bottles, or items) are inside ONE priced package. If unit_price is the price of a single can, use 1. If unit_price is the price of a 12-can case, use 12. A line printed 4/6/12 OZ is 4 six-packs, so 24. On a Cases/Units invoice this is Units divided by Cases (2 cases and 24 units is 12). Do not use the line quantity. Omit this when the package size is not printed.",
+            },
+            cases: {
+              type: "number",
+              description:
+                "The Cases column, only when the invoice prints Whls / Cases / Units / Net / Amount. Leave it out on every other invoice.",
+            },
+            units: {
+              type: "number",
+              description:
+                "The Units column on that same layout: the total cans or bottles on the line. Leave it out on every other invoice.",
+            },
+            line_amount: {
+              type: "number",
+              description:
+                "The extended amount printed on this line, negative for a credit or return. On the case layout this is the Amount column and it equals Cases times Net. Leave it out when the line prints no amount.",
             },
             category: {
               type: "string",
@@ -126,7 +145,14 @@ function extractionPrompt(fileCount: number, isPdf: boolean): string {
     "(a case of 12 is 12; a single can is 1; 4/6/12 OZ is 24). Omit it when the invoice does not say. " +
     "Do not stop after the first page. If any totals aren't printed, compute subtotal as the sum of line totals and leave tax as 0 " +
     "unless a tax amount is visible. If it's not a valid invoice, set is_invoice to false and explain why in rejection_reason " +
-    "instead of guessing at data."
+    "instead of guessing at data. " +
+    "Some beverage invoices group products under a package heading such as \"12OZ CN 1/12\" and print columns Whls, Cases, Units, Net, and Amount. " +
+    "Whls is a list price; ignore it. quantity is Cases, unit_price is Net (the price of one case), units_in_package is Units divided by Cases, " +
+    "and line_amount is Amount. A line with 2 cases, 24 units, Net 21.00, and Amount 42.00 is quantity 2, unit_price 21, units_in_package 12, and line_amount 42. " +
+    "It is not 24 times 21. The package heading is not a product line, and a SUBTOTAL row is not a product line. " +
+    "Credit and return sections are real lines: keep the count positive and make unit_price and line_amount negative. " +
+    "A single-unit credit has no Cases column, so quantity is the Units count and unit_price is Amount divided by that count. " +
+    "When the invoice prints Amount Due, that number is the total, after credits."
   );
 }
 
@@ -144,6 +170,79 @@ function emptyResult(rejectionReason: string): ParsedInvoiceResult {
   };
 }
 
+interface RawLine {
+  name?: unknown;
+  quantity?: unknown;
+  unit_price?: unknown;
+  units_in_package?: unknown;
+  cases?: unknown;
+  units?: unknown;
+  line_amount?: unknown;
+  category?: unknown;
+  barcode?: unknown;
+}
+
+function finite(value: unknown): number | null {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function moneyClose(a: number, b: number): boolean {
+  return Math.abs(a - b) < 0.02;
+}
+
+/**
+ * A Cases/Units/Net invoice prices the case. The reader sometimes returns the
+ * Units column as the quantity, so 2 cases at $21 become 24 × $21. When the
+ * printed line amount disagrees, put the quantity back on the case.
+ */
+function readLine(li: RawLine): ParsedInvoiceLineItem | null {
+  const name = String(li.name ?? "").trim() || "Unlabeled item";
+  if (/^(sub\s*total|total|amount due)$/i.test(name)) return null;
+
+  const stated = finite(li.units_in_package);
+  let pack = stated !== null && stated > 0 ? stated : inferPackQuantity(name);
+  let quantity = finite(li.quantity) ?? 0;
+  let unitPrice = finite(li.unit_price) ?? 0;
+
+  const cases = finite(li.cases);
+  const units = finite(li.units);
+  const lineAmount = finite(li.line_amount);
+
+  if (cases !== null && cases > 0 && units !== null && units > 0 && lineAmount !== null && lineAmount !== 0) {
+    const perCase = units / cases;
+    if (perCase >= 1 && Math.abs(perCase - Math.round(perCase)) < 0.01) {
+      quantity = cases;
+      unitPrice = lineAmount / cases;
+      pack = Math.round(perCase);
+    }
+  }
+
+  if (lineAmount !== null && lineAmount !== 0 && quantity > 0 && !moneyClose(quantity * unitPrice, lineAmount)) {
+    if (pack !== null && pack > 1) {
+      const caseQty = quantity / pack;
+      if (caseQty >= 1 && Math.abs(caseQty - Math.round(caseQty)) < 0.01 && moneyClose(Math.abs(Math.round(caseQty) * unitPrice), Math.abs(lineAmount))) {
+        quantity = Math.round(caseQty);
+      }
+    }
+    if (!moneyClose(quantity * unitPrice, lineAmount) && moneyClose(Math.abs(quantity * unitPrice), Math.abs(lineAmount))) {
+      unitPrice = Math.sign(lineAmount) * Math.abs(unitPrice);
+    } else if (!moneyClose(quantity * unitPrice, lineAmount) && quantity !== 1 && moneyClose(Math.abs(unitPrice), Math.abs(lineAmount))) {
+      unitPrice = lineAmount / quantity;
+    }
+  }
+
+  if (!(quantity > 0)) return null;
+  return {
+    name,
+    quantity,
+    unit_price: unitPrice,
+    units_in_package: pack,
+    category: (CATEGORIES as readonly string[]).includes(String(li.category)) ? String(li.category) : null,
+    barcode: barcodeKey(li.barcode == null ? null : String(li.barcode)),
+  };
+}
+
 function parseToolInput(input: Record<string, unknown>): ParsedInvoiceResult {
   const isInvoice = input.is_invoice === true;
   return {
@@ -153,21 +252,9 @@ function parseToolInput(input: Record<string, unknown>): ParsedInvoiceResult {
     invoiceNumber: (input.invoice_number as string) ?? "",
     invoiceDate: (input.invoice_date as string) ?? null,
     lineItems: Array.isArray(input.line_items)
-      ? (input.line_items as ParsedInvoiceLineItem[])
-          .map((li) => {
-            const name = String(li.name ?? "").trim() || "Unlabeled item";
-            const stated = Number((li as { units_in_package?: unknown }).units_in_package);
-            const pack = Number.isFinite(stated) && stated > 0 ? stated : inferPackQuantity(name);
-            return {
-              name,
-              quantity: Number(li.quantity) || 0,
-              unit_price: Number(li.unit_price) || 0,
-              units_in_package: pack,
-              category: (CATEGORIES as readonly string[]).includes(String(li.category)) ? String(li.category) : null,
-              barcode: barcodeKey(li.barcode == null ? null : String(li.barcode)),
-            };
-          })
-          .filter((li) => li.quantity > 0)
+      ? (input.line_items as RawLine[])
+          .map((li) => readLine(li))
+          .filter((li): li is ParsedInvoiceLineItem => li !== null && li.quantity > 0)
       : [],
     subtotal: Number(input.subtotal) || 0,
     tax: Number(input.tax) || 0,
@@ -230,7 +317,8 @@ export async function parseInvoiceDocument(
       content:
         "The previous extraction was incomplete or cut off. Call record_invoice again with the FULL invoice: " +
         "vendor, invoice number, date, and every billed product line from every page, in the same top-to-bottom order " +
-        "they are printed. Do not omit or reorder items.",
+        "they are printed. Do not omit or reorder items. Where the invoice prints Cases and Units, quantity is Cases and " +
+        "unit_price is the Net price of one case, not Units times Net.",
     });
   }
 
