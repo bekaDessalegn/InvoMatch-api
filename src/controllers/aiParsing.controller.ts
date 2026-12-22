@@ -4,6 +4,8 @@ import { supabase } from "../db/supabase";
 import { analyzeDeliveryPhoto } from "../services/deliveryAnalysis";
 import { parseInvoiceDocument } from "../services/invoiceParsing";
 import { signStoragePath, uploadToStorage } from "../services/storage";
+import { packShape } from "../utils/packQuantity";
+import { readAll } from "../utils/page";
 import { findVendor } from "../utils/vendorNames";
 import { ApiError } from "../middleware/errorHandler";
 import { sortByCreatedAt } from "../utils/order";
@@ -80,6 +82,13 @@ export async function parseInvoice(req: Request, res: Response) {
   }
 
   const catalog = await loadCatalog(req.accountId!);
+  const matches = result.lineItems.map((li) =>
+    matchLine(catalog, matchedVendor?.id ?? null, { raw_name: li.name, barcode: li.barcode })
+  );
+  const singles = await soldAsSingles(
+    req.storeIds!,
+    result.lineItems.flatMap((li, i) => (packShape(li.name) && matches[i]!.item ? [matches[i]!.item!.id] : []))
+  );
 
   res.json({
     data: {
@@ -93,13 +102,16 @@ export async function parseInvoice(req: Request, res: Response) {
       },
       invoice_number: result.invoiceNumber,
       invoice_date: result.invoiceDate,
-      line_items: result.lineItems.map((li) => {
-        const match = matchLine(catalog, matchedVendor?.id ?? null, { raw_name: li.name, barcode: li.barcode });
+      line_items: result.lineItems.map((li, i) => {
+        const match = matches[i]!;
+        const packed = packShape(li.name);
+        const cans = packed ? packed.sell * packed.inner : null;
         return {
           raw_name: li.name,
           quantity: li.quantity,
           unit_price: li.unit_price,
-          pack_quantity: li.units_in_package,
+          // Someone changed this item to single cans before, so keep doing that.
+          pack_quantity: cans !== null && match.item && singles.get(match.item.id) === cans ? cans : li.units_in_package,
           barcode: li.barcode,
           category: match.item?.category ?? li.category,
           item_id: match.item?.id ?? null,
@@ -112,6 +124,26 @@ export async function parseInvoice(req: Request, res: Response) {
       total: result.total,
     },
   });
+}
+
+/** The pack size last saved for each item, to notice the ones a store sells one by one. */
+async function soldAsSingles(storeIds: string[], itemIds: string[]): Promise<Map<string, number>> {
+  const last = new Map<string, number>();
+  const ids = [...new Set(itemIds)];
+  for (let from = 0; from < ids.length; from += 100) {
+    const rows = await readAll<{ item_id: string; pack_quantity: number | null }>((a, b) =>
+      supabase
+        .from("price_history")
+        .select("item_id, pack_quantity")
+        .in("store_id", storeIds)
+        .in("item_id", ids.slice(from, from + 100))
+        .order("recorded_at", { ascending: false })
+        .order("id")
+        .range(a, b)
+    );
+    for (const row of rows) if (!last.has(row.item_id)) last.set(row.item_id, Number(row.pack_quantity));
+  }
+  return last;
 }
 
 /**

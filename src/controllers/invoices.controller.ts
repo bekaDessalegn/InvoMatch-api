@@ -247,7 +247,7 @@ export async function createInvoice(req: Request, res: Response) {
       raw_name: li.raw_name,
       quantity: li.quantity,
       unit_price: li.unit_price,
-      pack_quantity: li.pack_quantity === undefined ? inferPackQuantity(li.raw_name) : li.pack_quantity,
+      pack_quantity: li.pack_quantity ?? inferPackQuantity(li.raw_name),
       ...matchFields(li),
       invoice_id: invoice.id,
       store_id: storeId,
@@ -423,7 +423,7 @@ async function replaceInvoiceLines(
       raw_name: line.raw_name,
       quantity: line.quantity,
       unit_price: line.unit_price,
-      pack_quantity: line.pack_quantity === undefined ? inferPackQuantity(line.raw_name) : line.pack_quantity,
+      pack_quantity: line.pack_quantity ?? inferPackQuantity(line.raw_name),
       total_price: line.quantity * line.unit_price,
       ...matchFields(line),
       // A renamed line is another product unless the app says which one.

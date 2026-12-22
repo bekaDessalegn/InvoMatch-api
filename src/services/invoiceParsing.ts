@@ -3,7 +3,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { anthropic, CLAUDE_MODEL } from "./anthropic";
 import { barcodeKey } from "../utils/barcode";
 import { CATEGORIES } from "../utils/categories";
-import { inferPackQuantity, trustedPack } from "../utils/packQuantity";
+import { packShape, sellPack, trustedPack } from "../utils/packQuantity";
 
 export interface ParsedInvoiceLineItem {
   name: string;
@@ -206,7 +206,9 @@ function readLine(li: RawLine): ParsedInvoiceLineItem | null {
 
   let quantity = finite(li.quantity) ?? 0;
   const stated = trustedPack(finite(li.units_in_package), name, quantity);
-  let pack = stated ?? inferPackQuantity(name);
+  // Counted in cans until the end, because the quantity checks below need that.
+  const packed = packShape(name);
+  let pack = stated ?? (packed ? packed.sell * packed.inner : sellPack(null, name));
   let unitPrice = finite(li.unit_price) ?? 0;
 
   const cases = finite(li.cases);
@@ -241,7 +243,7 @@ function readLine(li: RawLine): ParsedInvoiceLineItem | null {
     name,
     quantity,
     unit_price: unitPrice,
-    units_in_package: pack,
+    units_in_package: sellPack(pack, name),
     category: (CATEGORIES as readonly string[]).includes(String(li.category)) ? String(li.category) : null,
     barcode: barcodeKey(li.barcode == null ? null : String(li.barcode)),
   };
