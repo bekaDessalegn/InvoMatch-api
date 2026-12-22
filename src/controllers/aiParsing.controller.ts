@@ -4,6 +4,7 @@ import { supabase } from "../db/supabase";
 import { analyzeDeliveryPhoto } from "../services/deliveryAnalysis";
 import { parseInvoiceDocument } from "../services/invoiceParsing";
 import { signStoragePath, uploadToStorage } from "../services/storage";
+import { findVendor } from "../utils/vendorNames";
 import { ApiError } from "../middleware/errorHandler";
 import { sortByCreatedAt } from "../utils/order";
 import { assertCanEdit } from "../utils/access";
@@ -72,9 +73,10 @@ export async function parseInvoice(req: Request, res: Response) {
       .from("vendors")
       .select("id, name")
       .eq("store_id", req.accountId!)
-      .ilike("name", result.vendorName.replace(/[\\%_]/g, (c) => `\\${c}`));
+      .order("created_at", { ascending: true });
     if (error) throw new ApiError(500, error.message);
-    matchedVendor = vendors?.[0] ?? null;
+    // "BURKE'S (Distributors …)" is the Burke's folder that already exists.
+    matchedVendor = findVendor(result.vendorName, vendors ?? []);
   }
 
   const catalog = await loadCatalog(req.accountId!);

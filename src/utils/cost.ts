@@ -1,4 +1,4 @@
-import { inferPackQuantity } from "./packQuantity";
+import { inferPackQuantity, trustedPack } from "./packQuantity";
 
 export interface Cost {
   amount: number;
@@ -7,8 +7,7 @@ export interface Cost {
 }
 
 export function packOf(pack: number | null | undefined, name: string): number | null {
-  const stored = pack == null ? null : Number(pack);
-  return stored != null && stored > 0 ? stored : inferPackQuantity(name);
+  return trustedPack(pack, name) ?? inferPackQuantity(name);
 }
 
 /** Package price divided by the units in that package, when the size is known. */

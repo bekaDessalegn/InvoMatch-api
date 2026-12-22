@@ -3,7 +3,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { anthropic, CLAUDE_MODEL } from "./anthropic";
 import { barcodeKey } from "../utils/barcode";
 import { CATEGORIES } from "../utils/categories";
-import { inferPackQuantity } from "../utils/packQuantity";
+import { inferPackQuantity, trustedPack } from "../utils/packQuantity";
 
 export interface ParsedInvoiceLineItem {
   name: string;
@@ -66,12 +66,12 @@ const invoiceTool: Anthropic.Tool = {
             unit_price: {
               type: "number",
               description:
-                "Price of one priced package, what the store pays. If the invoice has Price/Disc/Net columns, use Net — not the pre-discount Price and not the line Total. On a Whls / Cases / Units / Net / Amount invoice, Net is the price of one case: never use Whls, and never multiply Units by Net. Credits and returns are negative.",
+                "Price of one priced package, what the store pays, taken from the price column of the invoice. Never a retail price printed in the product description (2/$2, 3/$5, $1.29, 5.69). If the invoice has Price/Disc/Net columns, use Net — not the pre-discount Price and not the line Total. On a Whls / Cases / Units / Net / Amount invoice, Net is the price of one case: never use Whls, and never multiply Units by Net. Credits and returns are negative.",
             },
             units_in_package: {
               type: "number",
               description:
-                "How many individual retail units (cans, bottles, or items) are inside ONE priced package. If unit_price is the price of a single can, use 1. If unit_price is the price of a 12-can case, use 12. A line printed 4/6/12 OZ is 4 six-packs, so 24. On a Cases/Units invoice this is Units divided by Cases (2 cases and 24 units is 12). Do not use the line quantity. Omit this when the package size is not printed.",
+                "How many individual retail units (cans, bottles, or items) are inside ONE priced package. If unit_price is the price of a single can, use 1. If unit_price is the price of a 12-can case, use 12. A line printed 4/6/12 OZ is 4 six-packs, so 24. On a Cases/Units invoice this is Units divided by Cases (2 cases and 24 units is 12). Do not use the line quantity. Never take it from a retail price in the description: 2/$2 means two for $2 at the register, and 5.69 CT means the bag is marked $5.69, so neither is a count. Omit this when the package size is not printed.",
             },
             cases: {
               type: "number",
@@ -141,6 +141,10 @@ function extractionPrompt(fileCount: number, isPdf: boolean): string {
     "put it in the barcode field of the product it belongs to. Skip pallet IDs, " +
     "headers, signatures, and out-of-stock / $0.00 total rows. If the invoice has Price, Discount, and Net columns, unit_price " +
     "must be the Net (what the store pays), not the pre-discount Price and not the line Total. " +
+    "Product descriptions often include the retail price printed on the package or a promotion, like 5.69, 2.79, $1.29, 2/$2, 2/$3 or 3/$5 " +
+    "(2/$2 means two for $2 at the register). These are selling prices for the store's customers. Keep them in the name, but never use them " +
+    "as unit_price, quantity, or units_in_package: unit_price always comes from the invoice's price column. A number followed by CT counts " +
+    "items only when it is a whole number such as 12 CT; 5.69 CT is a $5.69 price mark. Never divide a unit price by the quantity ordered. " +
     "For each line, set units_in_package to the number of individual cans, bottles, or items inside the priced package " +
     "(a case of 12 is 12; a single can is 1; 4/6/12 OZ is 24). Omit it when the invoice does not say. " +
     "Do not stop after the first page. If any totals aren't printed, compute subtotal as the sum of line totals and leave tax as 0 " +
@@ -200,9 +204,9 @@ function readLine(li: RawLine): ParsedInvoiceLineItem | null {
   const name = String(li.name ?? "").trim() || "Unlabeled item";
   if (/^(sub\s*total|total|amount due)$/i.test(name)) return null;
 
-  const stated = finite(li.units_in_package);
-  let pack = stated !== null && stated > 0 ? stated : inferPackQuantity(name);
   let quantity = finite(li.quantity) ?? 0;
+  const stated = trustedPack(finite(li.units_in_package), name, quantity);
+  let pack = stated ?? inferPackQuantity(name);
   let unitPrice = finite(li.unit_price) ?? 0;
 
   const cases = finite(li.cases);

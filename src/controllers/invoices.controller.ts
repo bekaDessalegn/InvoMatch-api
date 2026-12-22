@@ -14,6 +14,7 @@ import { sortByCreatedAt } from "../utils/order";
 import { assertCanChangeInvoice, assertCanEdit, creatorScope, withCreatorNames } from "../utils/access";
 import { type DeliveryLineForStatus, rollupDeliveryStatus } from "../utils/deliveryStatus";
 import { inferPackQuantity } from "../utils/packQuantity";
+import { sameVendor } from "../utils/vendorNames";
 
 const lineItemSchema = z.object({
   id: z.string().uuid().optional(),
@@ -229,6 +230,7 @@ export async function createInvoice(req: Request, res: Response) {
   const storeId = req.storeId!;
   await assertOwnVendor(req, invoiceFields.vendor_id);
   await assertOwnItems(req, line_items);
+  await assertNotSaved(storeId, invoiceFields.vendor_id, invoiceFields.invoice_number);
 
   const { data: invoice, error: invoiceError } = await supabase
     .from("invoices")
@@ -352,6 +354,37 @@ async function assertOwnVendor(req: Request, vendorId: string): Promise<void> {
   const { data, error } = await supabase.from("vendors").select("id").eq("id", vendorId).eq("store_id", req.accountId!).maybeSingle();
   if (error) throw new ApiError(500, error.message);
   if (!data) throw new ApiError(400, "That supplier does not exist");
+}
+
+/**
+ * The same invoice number from the same supplier (or another folder of the
+ * same supplier) is almost always the same paper scanned twice. Saving it
+ * again would count the delivery and its prices twice.
+ */
+async function assertNotSaved(storeId: string, vendorId: string, invoiceNumber: string): Promise<void> {
+  const number = invoiceNumber.trim();
+  if (!number) return;
+  const { data, error } = await supabase
+    .from("invoices")
+    .select("id, vendor_id, invoice_date, vendors(name)")
+    .eq("store_id", storeId)
+    .ilike("invoice_number", number.replace(/[\\%_]/g, (c) => `\\${c}`));
+  if (error) throw new ApiError(500, error.message);
+  if (!data?.length) return;
+  const { data: vendor } = await supabase.from("vendors").select("name").eq("id", vendorId).maybeSingle();
+  const match = data.find((invoice) => {
+    if (invoice.vendor_id === vendorId) return true;
+    const other = invoice.vendors as unknown as { name: string } | null;
+    return !!vendor?.name && !!other?.name && sameVendor(vendor.name, other.name);
+  });
+  if (match) {
+    throw new ApiError(
+      409,
+      `Invoice ${number} from this supplier is already saved. Open it from Invoices instead of saving it again.`,
+      { invoice_id: match.id },
+      "duplicate_invoice"
+    );
+  }
 }
 
 async function assertOwnItems(req: Request, lines: z.infer<typeof lineItemSchema>[]): Promise<void> {

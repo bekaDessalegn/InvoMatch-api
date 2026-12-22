@@ -3,6 +3,7 @@ import { ApiError } from "../middleware/errorHandler";
 import { comparableCost, type Cost, money, packOf, shelfPrice } from "../utils/cost";
 import { loadMargins, type Margins } from "../utils/margins";
 import { readAll } from "../utils/page";
+import { vendorGroups } from "../utils/vendorNames";
 
 /**
  * Everything known about an account's prices, read once and used for price
@@ -44,6 +45,8 @@ export interface PriceBook {
   stores: Map<string, { name: string; archived: boolean }>;
   items: Map<string, ItemInfo>;
   vendors: Map<string, string>;
+  /** Supplier folders that are the same company share one id (see vendorGroups). */
+  vendorGroup: Map<string, string>;
   invoices: Map<string, string>;
   /** Newest first, one row per item per invoice. */
   rows: PriceRow[];
@@ -112,7 +115,7 @@ export async function loadPriceBook(accountId: string, now = new Date()): Promis
       supabase.from("items").select("id, canonical_name, category").eq("store_id", accountId).order("id").range(from, to)
     ),
     readAll<{ id: string; name: string }>((from, to) =>
-      supabase.from("vendors").select("id, name").eq("store_id", accountId).order("id").range(from, to)
+      supabase.from("vendors").select("id, name").eq("store_id", accountId).order("created_at").order("id").range(from, to)
     ),
     readAll<{ id: string; item_id: string; vendor_id: string; vendor_description: string }>((from, to) =>
       supabase.from("vendor_items").select("id, item_id, vendor_id, vendor_description").eq("store_id", accountId).order("id").range(from, to)
@@ -157,6 +160,8 @@ export async function loadPriceBook(accountId: string, now = new Date()): Promis
   for (const row of history) {
     const key = `${row.invoice_id}:${row.item_id}`;
     if (seen.has(key)) continue;
+    // Credits, returns and free goods are not what the item costs.
+    if (!(Number(row.price) > 0)) continue;
     seen.add(key);
     if (row.invoices) invoices.set(row.invoice_id, row.invoices.invoice_number);
     rows.push({
@@ -194,6 +199,7 @@ export async function loadPriceBook(accountId: string, now = new Date()): Promis
     stores: new Map(stores.map((s) => [s.id, { name: s.name, archived: !!s.archived_at }])),
     items: itemMap,
     vendors: new Map(vendors.map((v) => [v.id, v.name])),
+    vendorGroup: vendorGroups(vendors),
     invoices,
     rows,
     purchases,
@@ -232,13 +238,22 @@ function groupByItem(rows: PriceRow[]): Map<string, PriceRow[]> {
   return groups;
 }
 
+/** The supplier a folder belongs to, so "BURKE'S" and "Burke's Distributors" are one. */
+export function supplierOf(book: PriceBook, vendorId: string): string {
+  return book.vendorGroup.get(vendorId) ?? vendorId;
+}
+
 /** Newest price from each supplier, cheapest first. Both sides must be priced the same way. */
 export function supplierPrices(book: PriceBook, itemId: string, now = new Date()) {
   const latest = new Map<string, PriceRow>();
-  for (const row of book.rows) if (row.item_id === itemId && !latest.has(row.vendor_id)) latest.set(row.vendor_id, row);
+  for (const row of book.rows) {
+    const supplier = supplierOf(book, row.vendor_id);
+    if (row.item_id === itemId && !latest.has(supplier)) latest.set(supplier, row);
+  }
   return [...latest.values()]
     .map((row) => ({
       vendor_id: row.vendor_id,
+      supplier_id: supplierOf(book, row.vendor_id),
       vendor_name: book.vendors.get(row.vendor_id) ?? "Unknown supplier",
       description: book.descriptions.get(`${itemId}:${row.vendor_id}`) ?? null,
       price: row.price,
@@ -264,6 +279,16 @@ export interface CheaperOffer {
   basis: "month" | "delivery";
 }
 
+/**
+ * Another supplier's price is comparable only when it is a different company
+ * and the same package: per item on both sides, and the same count per pack.
+ */
+function comparable(book: PriceBook, current: PriceRow, offer: ReturnType<typeof supplierPrices>[number]): boolean {
+  if (offer.supplier_id === supplierOf(book, current.vendor_id)) return false;
+  if (offer.per_unit !== current.cost.perUnit) return false;
+  return offer.pack_quantity === current.pack;
+}
+
 /** Items a store could buy for less from another supplier it has invoices from. */
 export function cheaperOffers(book: PriceBook, storeIds: string[], now = new Date(), withHidden = false): CheaperOffer[] {
   const offers: CheaperOffer[] = [];
@@ -274,8 +299,7 @@ export function cheaperOffers(book: PriceBook, storeIds: string[], now = new Dat
       if (!current) continue;
       const best = supplierPrices(book, itemId, now).find(
         (offer) =>
-          offer.vendor_id !== current.vendor_id &&
-          offer.per_unit === current.cost.perUnit &&
+          comparable(book, current, offer) &&
           now.getTime() - new Date(offer.date).getTime() <= TOO_OLD_DAYS * DAY
       );
       if (!best || current.cost.amount - best.unit_cost < SAME_PRICE) continue;
@@ -340,8 +364,9 @@ function lastChange(rows: PriceRow[], now: Date) {
   for (let i = 1; i < rows.length; i += 1) {
     const row = rows[i]!;
     // A can and a case are not the same price. Wait until both sides are
-    // priced the same way instead of reporting $3 against $40.
-    if (row.cost.perUnit !== newest.cost.perUnit) return null;
+    // priced the same way instead of reporting $3 against $40. A different
+    // pack size needs a person to check it before it counts as a new price.
+    if (row.cost.perUnit !== newest.cost.perUnit || row.pack !== newest.pack) return null;
     if (money(row.cost.amount) === money(newest.cost.amount)) continue;
     const latest = rows[i - 1]!;
     // Old news: the price has been steady for a month since.
@@ -352,8 +377,9 @@ function lastChange(rows: PriceRow[], now: Date) {
 }
 
 /**
- * An alert is the two newest prices a store paid for an item disagreeing,
- * even when they came from different suppliers.
+ * An alert is the two newest prices a store paid one supplier for an item
+ * disagreeing. A different supplier's price is a comparison, not a price
+ * change, and shows up in cheaperOffers instead.
  */
 export function priceAlerts(
   book: PriceBook,
@@ -366,7 +392,9 @@ export function priceAlerts(
     const own = book.rows.filter(
       (row) => row.store_id === storeId && (!options.onlyInvoices || options.onlyInvoices.has(row.invoice_id))
     );
-    for (const [itemId, rows] of groupByItem(own)) {
+    for (const [itemId, all] of groupByItem(own)) {
+      const supplier = supplierOf(book, all[0]!.vendor_id);
+      const rows = all.filter((row) => supplierOf(book, row.vendor_id) === supplier);
       const change = lastChange(rows, now);
       if (!change) continue;
       const { latest, previous, earlier } = change;
@@ -380,8 +408,7 @@ export function priceAlerts(
       const usage = usageOf(book, storeId, itemId, latest.invoice_id, latest.cost.perUnit, now);
       const cheaper = supplierPrices(book, itemId, now).find(
         (offer) =>
-          offer.vendor_id !== latest.vendor_id &&
-          offer.per_unit === latest.cost.perUnit &&
+          comparable(book, latest, offer) &&
           latest.cost.amount - offer.unit_cost >= SAME_PRICE &&
           !offer.stale
       );
