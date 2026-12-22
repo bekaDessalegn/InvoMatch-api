@@ -43,7 +43,7 @@ export async function runSchedule(now = new Date(), force = false): Promise<void
   busy = true;
   lastRun = now.getTime();
   try {
-    for (const job of [uncheckedDeliveries, unpaidCredits, quietStores, endingTrials, weeklySummary]) {
+    for (const job of [uncheckedDeliveries, unpaidCredits, quietStores, firstInvoices, endingTrials, weeklySummary]) {
       try {
         await job(now);
       } catch (error) {
@@ -164,6 +164,46 @@ async function quietStores(now: Date): Promise<void> {
         body: `Nothing scanned for ${quiet} days, which is longer than usual. Scan the latest delivery so your prices stay up to date.`,
         target: { screen: "scan" },
         key: `idle:${store.id}:${last}`,
+      },
+      now
+    );
+  }
+}
+
+/**
+ * An owner who signed up and never scanned anything: after 2 days, and once
+ * more after 5. After 10 days it stops, so old accounts are left alone.
+ */
+async function firstInvoices(now: Date): Promise<void> {
+  const { data, error } = await supabase
+    .from("stores")
+    .select("id, name, account_id, created_at")
+    .is("archived_at", null)
+    .lte("created_at", new Date(now.getTime() - 2 * DAY).toISOString())
+    .gte("created_at", new Date(now.getTime() - 10 * DAY).toISOString());
+  if (error) throw new Error(error.message);
+  for (const store of data ?? []) {
+    // An extra store of an owner who already scans is not a new user.
+    if (store.id !== store.account_id) continue;
+    const { data: scanned, error: scanError } = await supabase
+      .from("invoices")
+      .select("id, stores!inner(account_id)")
+      .eq("stores.account_id", store.account_id)
+      .limit(1);
+    if (scanError) throw new Error(scanError.message);
+    if (scanned && scanned.length > 0) continue;
+    const second = now.getTime() - Date.parse(store.created_at as string) >= 5 * DAY;
+    await notifyInDaytime(
+      {
+        kind: "idle",
+        userIds: await ownersOf(store.id as string),
+        storeId: store.id as string,
+        title: second ? "Your first invoice is still waiting" : "Scan your first invoice",
+        body: second
+          ? "Take a photo of any supplier invoice. InvoMatch reads the items and prices, and tells you when one goes up."
+          : `Take a photo of the latest invoice at ${store.name}. InvoMatch reads the items and prices for you.`,
+        target: { screen: "scan" },
+        key: `first_invoice:${store.id}:${second ? 2 : 1}`,
       },
       now
     );
