@@ -30,6 +30,25 @@ const upsertDeliveryLineItemSchema = z.object({
 const DELIVERY_SELECT =
   "*, invoices(invoice_number, vendor_id, created_by, vendors(name)), delivery_line_items(*, invoice_line_items(raw_name, quantity, unit_price, created_at, items(canonical_name)))";
 
+/**
+ * The plain list (home screen) only shows a few recent rows and a count for
+ * this month, so it skips photos and item names and stops at LIST_LIMIT rows.
+ * Sending the whole history with signed photo links ran the server out of memory.
+ */
+const DELIVERY_LIST_SELECT =
+  "id, invoice_id, store_id, status, created_at, created_by, invoices(invoice_number, vendor_id, created_by, vendors(name)), delivery_line_items(id, invoice_line_item_id, match_status, detected_quantity, confirmed_quantity, invoice_line_items(quantity, created_at))";
+const LIST_LIMIT = 200;
+
+type DeliveryListRow = {
+  id: string;
+  status: string;
+  created_by?: string | null;
+  photo_paths?: string[] | null;
+  delivery_line_items?:
+    | { confirmed_quantity?: number | null; invoice_line_items?: { quantity?: number | null; created_at?: string | null } | null }[]
+    | null;
+};
+
 /** Replaces each delivery's stored photo paths with short-lived signed URLs. */
 async function signDeliveryPhotos<T extends { photo_paths: string[] }>(
   deliveries: T[]
@@ -70,11 +89,14 @@ function canViewDelivery(
 }
 
 export async function listDeliveries(req: Request, res: Response) {
+  // With invoice_id the app wants the latest full delivery for that invoice.
+  const forInvoice = typeof req.query.invoice_id === "string";
   let query = supabase
     .from("deliveries")
-    .select(DELIVERY_SELECT)
+    .select(forInvoice ? DELIVERY_SELECT : DELIVERY_LIST_SELECT)
     .in("store_id", req.storeIds!)
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: false })
+    .limit(forInvoice ? 1 : LIST_LIMIT);
 
   if (req.query.status) {
     query = query.eq("status", req.query.status as string);
@@ -92,8 +114,11 @@ export async function listDeliveries(req: Request, res: Response) {
 
   const { data, error } = await query;
   if (error) throw new ApiError(500, error.message);
-  const signed = await withRolledUpStatus(await signDeliveryPhotos(data ?? []));
-  const named = await withCreatorNames(signed);
+  const rows = (data ?? []) as unknown as DeliveryListRow[];
+  const withPhotos = forInvoice
+    ? await signDeliveryPhotos(rows.map((d) => ({ ...d, photo_paths: d.photo_paths ?? [] })))
+    : rows.map((d) => ({ ...d, photo_urls: [] as (string | null)[] }));
+  const named = await withCreatorNames(await withRolledUpStatus(withPhotos));
   res.json({
     data: named.map((delivery) => ({
       ...delivery,
