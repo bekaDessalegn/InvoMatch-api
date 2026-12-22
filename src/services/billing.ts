@@ -486,6 +486,14 @@ export async function setStoreSubscriptionOverride(
   }
   const { error } = await supabase.from("stores").update(patch).eq("id", storeId);
   if (error) throw new ApiError(500, error.message);
+  // Free access given by hand replaces the free trial: once it's switched
+  // back on, the owner chooses a plan instead of starting a 7-day trial.
+  if (override === "off") {
+    const { error: claimError } = await supabase
+      .from("trial_claims")
+      .upsert({ owner_hash: await ownerKey(storeId) }, { onConflict: "owner_hash", ignoreDuplicates: true });
+    if (claimError) throw new ApiError(500, claimError.message);
+  }
   const updated = await loadStore(storeId);
   return {
     subscription_override: updated.subscription_override,
