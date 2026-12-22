@@ -47,3 +47,14 @@ export async function signStoragePath(
   if (error) return null; // Don't fail the whole request over a stale/missing file.
   return data.signedUrl;
 }
+
+/** Signs many paths with one request. Files that are missing map to null. */
+export async function signStoragePaths(
+  bucket: "invoice-photos" | "delivery-photos",
+  paths: string[]
+): Promise<Map<string, string | null>> {
+  if (paths.length === 0) return new Map();
+  const { data, error } = await supabase.storage.from(bucket).createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
+  if (error) return new Map();
+  return new Map(data.flatMap((row) => (row.path ? [[row.path, row.error ? null : row.signedUrl] as const] : [])));
+}

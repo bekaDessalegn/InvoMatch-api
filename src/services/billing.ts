@@ -475,31 +475,73 @@ export async function markSubscribed(input: {
   if (error) throw new ApiError(500, error.message);
 }
 
+/** Free access given by hand, and a trial, are one offer: having had one uses up the other. */
+async function useUpTrial(storeId: string): Promise<void> {
+  const { error } = await supabase
+    .from("trial_claims")
+    .upsert({ owner_hash: await ownerKey(storeId) }, { onConflict: "owner_hash", ignoreDuplicates: true });
+  if (error) throw new ApiError(500, error.message);
+}
+
+/**
+ * Free access with an end date. It uses the grace window, so nothing has to be
+ * switched back: scans are free until that moment, the app shows the date, and
+ * after it the store needs a plan.
+ */
+export async function giveFreeAccess(storeId: string, until: Date) {
+  const settings = await getSettings();
+  await useUpTrial(storeId);
+  const { error } = await supabase
+    .from("stores")
+    // With subscriptions off for everyone, this store still has to end somewhere.
+    .update({ subscription_override: settings.subscription_mode ? null : "on", grace_until: until.toISOString() })
+    .eq("id", storeId);
+  if (error) throw new ApiError(500, error.message);
+  return accessOf(storeId);
+}
+
+/** Ends a running trial today. The owner chooses a plan to keep scanning. */
+export async function endTrial(storeId: string) {
+  const store = await loadStore(storeId);
+  if (!inTrial(store)) throw new ApiError(409, "This store is not on a free trial.");
+  const now = new Date().toISOString();
+  const { error: lotError } = await supabase.from("scan_lots").update({ expires_at: now }).eq("store_id", storeId).eq("source", "trial");
+  if (lotError) throw new ApiError(500, lotError.message);
+  const { error } = await supabase.from("stores").update({ trial_ends_at: now }).eq("id", storeId);
+  if (error) throw new ApiError(500, error.message);
+  return accessOf(storeId);
+}
+
+async function accessOf(storeId: string) {
+  const [settings, store] = await Promise.all([getSettings(), loadStore(storeId)]);
+  return {
+    subscription_override: store.subscription_override,
+    grace_until: store.grace_until,
+    subscription_enforced: subscriptionEnforced(settings.subscription_mode, store.subscription_override),
+  };
+}
+
 export async function setStoreSubscriptionOverride(
   storeId: string,
   override: SubscriptionOverride,
+  /** Ends free access now, and skips the 14 days a store would otherwise get. */
+  endFree = false,
 ): Promise<{ subscription_override: SubscriptionOverride; grace_until: string | null; subscription_enforced: boolean }> {
   const [settings, store] = await Promise.all([getSettings(), loadStore(storeId)]);
   const patch: { subscription_override: SubscriptionOverride; grace_until?: string } = { subscription_override: override };
-  if (override === "on" && !settings.trial_mode && !store.grace_until && !isPaying(store)) {
+  if (endFree) {
+    patch.grace_until = new Date().toISOString();
+  } else if (override === "on" && !settings.trial_mode && !store.grace_until && !isPaying(store)) {
     patch.grace_until = new Date(Date.now() + GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
   }
   const { error } = await supabase.from("stores").update(patch).eq("id", storeId);
   if (error) throw new ApiError(500, error.message);
   // Free access given by hand replaces the free trial: once it's switched
   // back on, the owner chooses a plan instead of starting a 7-day trial.
-  if (override === "off") {
-    const { error: claimError } = await supabase
-      .from("trial_claims")
-      .upsert({ owner_hash: await ownerKey(storeId) }, { onConflict: "owner_hash", ignoreDuplicates: true });
-    if (claimError) throw new ApiError(500, claimError.message);
-  }
-  const updated = await loadStore(storeId);
-  return {
-    subscription_override: updated.subscription_override,
-    grace_until: updated.grace_until,
-    subscription_enforced: subscriptionEnforced(settings.subscription_mode, updated.subscription_override),
-  };
+  // Also when free access stops, for stores that got it before this was recorded.
+  const hadFree = store.subscription_override === "off" || (endFree && !!store.grace_until);
+  if (override === "off" || hadFree) await useUpTrial(storeId);
+  return accessOf(storeId);
 }
 
 export async function markCanceled(storeId: string): Promise<void> {

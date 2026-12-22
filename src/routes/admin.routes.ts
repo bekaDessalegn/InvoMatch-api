@@ -8,8 +8,16 @@ import {
   listAdminUsers,
   patchAdminSettings,
   patchAdminStoreSubscription,
+  postAdminEndTrial,
   postAdminScanAdjustment,
 } from "../controllers/admin.controller";
+import {
+  getAdminActivity,
+  getAdminAnalytics,
+  getAdminInvoice,
+  listAdminDeliveries,
+  listAdminInvoices,
+} from "../controllers/adminInsights.controller";
 import { listAnnouncements, previewAnnouncement, sendAnnouncement } from "../controllers/announcements.controller";
 import { asyncHandler } from "../middleware/asyncHandler";
 import { authenticate } from "../middleware/auth";
@@ -25,6 +33,12 @@ adminRouter.get("/users", asyncHandler(listAdminUsers));
 adminRouter.get("/stores", asyncHandler(listAdminStores));
 adminRouter.get("/stores/:id", asyncHandler(getAdminStore));
 adminRouter.patch("/stores/:id/subscription", asyncHandler(patchAdminStoreSubscription));
+adminRouter.post("/stores/:id/end-trial", asyncHandler(postAdminEndTrial));
+adminRouter.get("/invoices", asyncHandler(listAdminInvoices));
+adminRouter.get("/invoices/:id", asyncHandler(getAdminInvoice));
+adminRouter.get("/deliveries", asyncHandler(listAdminDeliveries));
+adminRouter.get("/activity", asyncHandler(getAdminActivity));
+adminRouter.get("/analytics", asyncHandler(getAdminAnalytics));
 adminRouter.post("/stores/:id/scans", asyncHandler(postAdminScanAdjustment));
 adminRouter.get("/announcements", asyncHandler(listAnnouncements));
 adminRouter.post("/announcements/preview", asyncHandler(previewAnnouncement));
