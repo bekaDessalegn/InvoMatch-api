@@ -142,6 +142,18 @@ export function trustedPack(pack: number | null | undefined, name: string, quant
   return n;
 }
 
+/**
+ * True when the pack size was taken from a printed price or weight: 5 from
+ * "5.29", 15 from "15.0". The number has to stand on its own to be a count.
+ */
+export function packFromPrice(read: number | null, source: unknown): boolean {
+  if (read === null || typeof source !== "string") return false;
+  const decimals = [...source.matchAll(/(\d+)\.(\d+)/g)];
+  if (!decimals.some((m) => Number(m[1]) === read || Number(m[2]) === read)) return false;
+  const rest = source.replace(/\d+\.\d+/g, " ");
+  return ![...rest.matchAll(/\d+/g)].some((m) => Number(m[0]) === read) && packShape(source) === null;
+}
+
 function positive(value: number | string): number | null {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : null;

@@ -3,7 +3,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { anthropic, CLAUDE_MODEL } from "./anthropic";
 import { barcodeKey } from "../utils/barcode";
 import { CATEGORIES } from "../utils/categories";
-import { packShape, sellPack, trustedPack } from "../utils/packQuantity";
+import { inferPackQuantity, packFromPrice, packShape, sellPack, trustedPack } from "../utils/packQuantity";
 
 export interface ParsedInvoiceLineItem {
   name: string;
@@ -57,7 +57,11 @@ const invoiceTool: Anthropic.Tool = {
         items: {
           type: "object",
           properties: {
-            name: { type: "string" },
+            name: {
+              type: "string",
+              description:
+                "The description exactly as printed, including a price or size in front of it: '5.29 MT PO WHD', '15.0 TOS SPIN'. Do not drop, reorder, or add words, and do not add the manufacturer.",
+            },
             quantity: {
               type: "number",
               description:
@@ -72,6 +76,11 @@ const invoiceTool: Anthropic.Tool = {
               type: "number",
               description:
                 "How many individual retail units (cans, bottles, or items) are inside ONE priced package. If unit_price is the price of a single can, use 1. If unit_price is the price of a 12-can case, use 12. A line printed 4/6/12 OZ is 4 six-packs, so 24. On a Cases/Units invoice this is Units divided by Cases (2 cases and 24 units is 12). Do not use the line quantity. Never take it from a retail price in the description: 2/$2 means two for $2 at the register, and 5.69 CT means the bag is marked $5.69, so neither is a count. Omit this when the package size is not printed.",
+            },
+            pack_text: {
+              type: "string",
+              description:
+                "The characters on the invoice that units_in_package was read from, copied exactly, such as '24PK', '4/6/12 OZ' or 'case of 12'. Leave it out only when units_in_package is left out.",
             },
             cases: {
               type: "number",
@@ -102,6 +111,11 @@ const invoiceTool: Anthropic.Tool = {
           },
           required: ["name", "quantity", "unit_price"],
         },
+      },
+      priced_each: {
+        type: "boolean",
+        description:
+          "true only when the column headers say that both the quantity and the cost are for single items, such as QTY EACH with EACH COST. The cost is then already for one item, whatever a CASE PKG INFO line says. false when lines are priced by the case or package, or when the headers do not say.",
       },
       subtotal: { type: "number" },
       tax: { type: "number" },
@@ -150,6 +164,10 @@ function extractionPrompt(fileCount: number, isPdf: boolean): string {
     "Do not stop after the first page. If any totals aren't printed, compute subtotal as the sum of line totals and leave tax as 0 " +
     "unless a tax amount is visible. If it's not a valid invoice, set is_invoice to false and explain why in rejection_reason " +
     "instead of guessing at data. " +
+    "Some snack invoices print the headers QTY EACH, UPC, DESCRIPTION, CASE PKG INFO, ITEM, EACH COST and TOTAL AMOUNT. Set priced_each to true for these: " +
+    "quantity is QTY EACH and unit_price is EACH COST, the price of one bag. A small line under the product such as 1 5REG or 2 5REG only says how the bags " +
+    "were boxed (2 cases of 5). It is not a product, and the 5 is not a pack size for the price. The number in front of the description, 5.29 or 2.29, is the " +
+    "price printed on the bag, and 15.0 is its weight. Never use any part of them as units_in_package. " +
     "Some beverage invoices group products under a package heading such as \"12OZ CN 1/12\" and print columns Whls, Cases, Units, Net, and Amount. " +
     "Whls is a list price; ignore it. quantity is Cases, unit_price is Net (the price of one case), units_in_package is Units divided by Cases, " +
     "and line_amount is Amount. A line with 2 cases, 24 units, Net 21.00, and Amount 42.00 is quantity 2, unit_price 21, units_in_package 12, and line_amount 42. " +
@@ -179,6 +197,7 @@ interface RawLine {
   quantity?: unknown;
   unit_price?: unknown;
   units_in_package?: unknown;
+  pack_text?: unknown;
   cases?: unknown;
   units?: unknown;
   line_amount?: unknown;
@@ -200,12 +219,17 @@ function moneyClose(a: number, b: number): boolean {
  * Units column as the quantity, so 2 cases at $21 become 24 × $21. When the
  * printed line amount disagrees, put the quantity back on the case.
  */
-function readLine(li: RawLine): ParsedInvoiceLineItem | null {
+function readLine(li: RawLine, pricedEach: boolean): ParsedInvoiceLineItem | null {
   const name = String(li.name ?? "").trim() || "Unlabeled item";
   if (/^(sub\s*total|total|amount due)$/i.test(name)) return null;
 
   let quantity = finite(li.quantity) ?? 0;
-  const stated = trustedPack(finite(li.units_in_package), name, quantity);
+  const read = finite(li.units_in_package);
+  // "15.0 TOS SPIN" starts with a weight, "5.29 MT PO WHD" with a shelf price.
+  // A short UPC next to the name is not a pack size either.
+  const isUpc = read !== null && read > 1 && Number(String(li.barcode ?? "").replace(/\D/g, "")) === read;
+  const misread = isUpc || (read !== null && read > 1000) || packFromPrice(read, li.pack_text) || (/^\s*\d+\.\d/.test(name) && packFromPrice(read, name));
+  const stated = misread ? null : trustedPack(read, name, quantity);
   // Counted in cans until the end, because the quantity checks below need that.
   const packed = packShape(name);
   let pack = stated ?? (packed ? packed.sell * packed.inner : sellPack(null, name));
@@ -239,6 +263,9 @@ function readLine(li: RawLine): ParsedInvoiceLineItem | null {
   }
 
   if (!(quantity > 0)) return null;
+  // "Each cost" is the price of one bag. A pack printed in the name still wins,
+  // so a case of beer is never shown as one can.
+  if (pricedEach && inferPackQuantity(name) === null) pack = 1;
   return {
     name,
     quantity,
@@ -249,7 +276,7 @@ function readLine(li: RawLine): ParsedInvoiceLineItem | null {
   };
 }
 
-function parseToolInput(input: Record<string, unknown>): ParsedInvoiceResult {
+export function parseToolInput(input: Record<string, unknown>): ParsedInvoiceResult {
   const isInvoice = input.is_invoice === true;
   return {
     isInvoice,
@@ -259,7 +286,7 @@ function parseToolInput(input: Record<string, unknown>): ParsedInvoiceResult {
     invoiceDate: (input.invoice_date as string) ?? null,
     lineItems: Array.isArray(input.line_items)
       ? (input.line_items as RawLine[])
-          .map((li) => readLine(li))
+          .map((li) => readLine(li, input.priced_each === true))
           .filter((li): li is ParsedInvoiceLineItem => li !== null && li.quantity > 0)
       : [],
     subtotal: Number(input.subtotal) || 0,
