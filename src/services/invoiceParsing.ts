@@ -92,6 +92,16 @@ const invoiceTool: Anthropic.Tool = {
               description:
                 "The Units column on that same layout: the total cans or bottles on the line. Leave it out on every other invoice.",
             },
+            full_cases: {
+              type: "number",
+              description:
+                "Only when one quantity column prints full cases and loose bottles together, such as a CS/BT column with 1 / 0 or 0 / 3. This is the number before the slash, and it may be 0. Leave it out on every other invoice.",
+            },
+            loose_bottles: {
+              type: "number",
+              description:
+                "The number after the slash in that same CS/BT column, and it may be 0. 0 / 3 is 3 single bottles, not 3 cases. Leave it out on every other invoice.",
+            },
             line_amount: {
               type: "number",
               description:
@@ -172,6 +182,11 @@ function extractionPrompt(fileCount: number, isPdf: boolean): string {
     "Whls is a list price; ignore it. quantity is Cases, unit_price is Net (the price of one case), units_in_package is Units divided by Cases, " +
     "and line_amount is Amount. A line with 2 cases, 24 units, Net 21.00, and Amount 42.00 is quantity 2, unit_price 21, units_in_package 12, and line_amount 42. " +
     "It is not 24 times 21. The package heading is not a product line, and a SUBTOTAL row is not a product line. " +
+    "Liquor and wine invoices often print one CS/BT column with two numbers, full cases / loose bottles, and BPC, the bottles per case. " +
+    "On these, always set full_cases, loose_bottles, line_amount, and units_in_package (the BPC number) on every line. " +
+    "1 / 0 with BPC: 12 is one case of 12. 0 / 3 with BPC: 24 is 3 single bottles, and the price on that line is for one bottle: " +
+    "full_cases 0, loose_bottles 3, quantity 3. A line with cases prints two prices, the case price above and the bottle price below. " +
+    "Use the case price less its discount as unit_price. Skip 0 / 0 lines, which were backordered. " +
     "Credit and return sections are real lines: keep the count positive and make unit_price and line_amount negative. " +
     "A single-unit credit has no Cases column, so quantity is the Units count and unit_price is Amount divided by that count. " +
     "When the invoice prints Amount Due, that number is the total, after credits."
@@ -200,6 +215,8 @@ interface RawLine {
   pack_text?: unknown;
   cases?: unknown;
   units?: unknown;
+  full_cases?: unknown;
+  loose_bottles?: unknown;
   line_amount?: unknown;
   category?: unknown;
   barcode?: unknown;
@@ -262,6 +279,24 @@ function readLine(li: RawLine, pricedEach: boolean): ParsedInvoiceLineItem | nul
     }
   }
 
+  // "0 / 3" under CS/BT is 3 single bottles, whatever the case size says. A line
+  // with both cases and bottles is counted in bottles, so it keeps one price.
+  const fullCases = finite(li.full_cases);
+  const bottles = finite(li.loose_bottles);
+  let loose = false;
+  if (fullCases !== null && bottles !== null && fullCases >= 0 && bottles >= 0) {
+    if (fullCases + bottles === 0) return null;
+    const count = fullCases === 0 ? bottles : bottles > 0 && read !== null && read > 1 ? fullCases * read + bottles : null;
+    if (count !== null) {
+      loose = true;
+      quantity = count;
+      if (lineAmount !== null && lineAmount !== 0) unitPrice = lineAmount / count;
+    } else if (bottles === 0) {
+      quantity = fullCases;
+      if (lineAmount !== null && lineAmount !== 0) unitPrice = lineAmount / fullCases;
+    }
+  }
+
   if (!(quantity > 0)) return null;
   // "Each cost" is the price of one bag. A pack printed in the name still wins,
   // so a case of beer is never shown as one can.
@@ -270,7 +305,7 @@ function readLine(li: RawLine, pricedEach: boolean): ParsedInvoiceLineItem | nul
     name,
     quantity,
     unit_price: unitPrice,
-    units_in_package: sellPack(pack, name),
+    units_in_package: loose ? 1 : sellPack(pack, name),
     category: (CATEGORIES as readonly string[]).includes(String(li.category)) ? String(li.category) : null,
     barcode: barcodeKey(li.barcode == null ? null : String(li.barcode)),
   };
