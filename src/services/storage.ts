@@ -48,13 +48,29 @@ export async function signStoragePath(
   return data.signedUrl;
 }
 
-/** Signs many paths with one request. Files that are missing map to null. */
-export async function signStoragePaths(
-  bucket: "invoice-photos" | "delivery-photos",
-  paths: string[]
-): Promise<Map<string, string | null>> {
-  if (paths.length === 0) return new Map();
-  const { data, error } = await supabase.storage.from(bucket).createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
-  if (error) return new Map();
-  return new Map(data.flatMap((row) => (row.path ? [[row.path, row.error ? null : row.signedUrl] as const] : [])));
+/**
+ * Deletes every invoice and delivery picture of these stores. The records are
+ * already gone by now, so a file that will not go is logged, not reported.
+ */
+export async function deleteStoreFiles(storeIds: string[]): Promise<void> {
+  const FILES_PER_CALL = 1000;
+  for (const bucket of ["invoice-photos", "delivery-photos"] as const) {
+    for (const storeId of storeIds) {
+      for (;;) {
+        const { data, error } = await supabase.storage.from(bucket).list(storeId, { limit: FILES_PER_CALL });
+        if (error) {
+          console.error(`Could not list ${bucket}/${storeId}:`, error.message);
+          break;
+        }
+        if (data.length === 0) break;
+        const { data: removed, error: removeError } = await supabase.storage
+          .from(bucket)
+          .remove(data.map((file) => `${storeId}/${file.name}`));
+        if (removeError || removed.length === 0) {
+          console.error(`Could not delete files in ${bucket}/${storeId}:`, removeError?.message ?? "nothing was removed");
+          break;
+        }
+      }
+    }
+  }
 }

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
 import { accountStores } from "../services/priceBook";
-import { upsertProfile } from "../utils/access";
+import { recordTerms, termsVersionField, upsertProfile } from "../utils/access";
 
 /** Must match the app's auth redirect and Supabase's allowed redirect URLs. */
 const AUTH_REDIRECT = "invomatch://login-callback";
@@ -21,6 +21,7 @@ const accessSchema = z.object({ store_ids: z.array(z.string().uuid()) });
 
 const acceptSchema = z.object({
   full_name: z.string().min(1, "Your name is required"),
+  terms_version: termsVersionField,
 });
 
 /** Invites sent before several stores existed only name one. */
@@ -337,6 +338,7 @@ export async function acceptInvite(req: Request, res: Response) {
   if (acceptError) throw new ApiError(500, acceptError.message);
 
   await upsertProfile(req.userId!, email, parsed.data.full_name);
+  await recordTerms(req.userId!, parsed.data.terms_version);
 
   const { data: store, error: storeError } = await supabase
     .from("stores")

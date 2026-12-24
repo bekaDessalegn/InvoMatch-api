@@ -1,4 +1,5 @@
 import type { Request } from "express";
+import { z } from "zod";
 
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
@@ -115,6 +116,36 @@ export async function withCreatorNames<T extends { created_by?: string | null }>
     ...row,
     created_by_name: row.created_by ? names.get(row.created_by) ?? null : null,
   }));
+}
+
+/** The version of the terms the app showed. Older versions of the app send none. */
+export const termsVersionField = z.number().int().positive().optional();
+
+/** Keeps which terms someone agreed to, and when. Returns false when it could not be saved. */
+export async function recordTerms(userId: string, version: number | undefined): Promise<boolean> {
+  if (!version) return false;
+  const { error } = await supabase
+    .from("legal_acceptances")
+    .upsert({ user_id: userId, version_id: version }, { onConflict: "user_id,version_id", ignoreDuplicates: true });
+  if (error) console.error(`Could not record terms ${version} for ${userId}:`, error.message);
+  return !error;
+}
+
+/**
+ * True when newer terms were published for everyone to agree to, and this
+ * person has not yet. A failed look-up never keeps someone out of the app.
+ */
+export async function termsDue(userId: string): Promise<boolean> {
+  const [asked, agreed] = await Promise.all([
+    supabase.from("legal_versions").select("id").eq("ask_again", true).order("id", { ascending: false }).limit(1).maybeSingle(),
+    supabase.from("legal_acceptances").select("version_id").eq("user_id", userId).order("version_id", { ascending: false }).limit(1).maybeSingle(),
+  ]);
+  const error = asked.error ?? agreed.error;
+  if (error) {
+    console.error("Could not check the terms:", error.message);
+    return false;
+  }
+  return !!asked.data && (asked.data.id as number) > ((agreed.data?.version_id as number | undefined) ?? 0);
 }
 
 export async function upsertProfile(userId: string, email: string, fullName: string): Promise<void> {

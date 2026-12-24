@@ -233,13 +233,13 @@ export async function getAdminStore(req: Request, res: Response) {
     if (countError) throw new ApiError(500, countError.message);
     return count ?? 0;
   };
-  const [invoices, deliveries, vendors, items, spend] = await Promise.all([
+  const [invoices, deliveries, vendors, items, scanned] = await Promise.all([
     counted("invoices", "store_id", ids),
     counted("deliveries", "store_id", ids),
     counted("vendors", "store_id", [storeId]),
     counted("items", "store_id", [storeId]),
-    readAll<{ store_id: string; total: number; status: string; created_at: string }>((from, to) =>
-      supabase.from("invoices").select("store_id, total, status, created_at").in("store_id", ids).order("id").range(from, to),
+    readAll<{ store_id: string; created_at: string }>((from, to) =>
+      supabase.from("invoices").select("store_id, created_at").in("store_id", ids).order("id").range(from, to),
     ),
   ]);
 
@@ -254,8 +254,7 @@ export async function getAdminStore(req: Request, res: Response) {
         deliveries,
         vendors,
         items,
-        invoice_value: spend.reduce((sum, row) => sum + (row.status === "confirmed" ? Number(row.total) : 0), 0),
-        last_invoice_at: spend.reduce<string | null>((last, row) => (!last || row.created_at > last ? row.created_at : last), null),
+        last_invoice_at: scanned.reduce<string | null>((last, row) => (!last || row.created_at > last ? row.created_at : last), null),
       },
       stores: (owned ?? []).map((row) => ({
         id: row.id,
@@ -263,7 +262,7 @@ export async function getAdminStore(req: Request, res: Response) {
         address: row.address,
         archived: !!row.archived_at,
         created_at: row.created_at,
-        invoices: spend.filter((invoice) => invoice.store_id === row.id).length,
+        invoices: scanned.filter((invoice) => invoice.store_id === row.id).length,
       })),
       subscription_override: normalizeOverride(store.subscription_override),
       subscription_enforced: subscriptionEnforced(Boolean(settings.subscription_mode), normalizeOverride(store.subscription_override)),

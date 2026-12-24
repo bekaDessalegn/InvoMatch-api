@@ -5,7 +5,9 @@ import { ApiError } from "../middleware/errorHandler";
 import { loadAccess } from "../middleware/auth";
 import { billingSnapshot } from "../services/billing";
 import { accountStores } from "../services/priceBook";
+import { deleteStoreFiles } from "../services/storage";
 import { applyListedPrices, stripeReady } from "../services/stripeBilling";
+import { termsDue } from "../utils/access";
 import { loadMargins } from "../utils/margins";
 
 /**
@@ -16,9 +18,10 @@ import { loadMargins } from "../utils/margins";
  * show the main app or the Create Store flow.
  */
 export async function getMe(req: Request, res: Response) {
-  const [{ accountId, access }, { data: profile, error: profileError }] = await Promise.all([
+  const [{ accountId, access }, { data: profile, error: profileError }, askTerms] = await Promise.all([
     loadAccess(req.userId!),
     supabase.from("user_profiles").select("full_name").eq("user_id", req.userId!).maybeSingle(),
+    termsDue(req.userId!),
   ]);
   if (profileError) throw new ApiError(500, profileError.message);
 
@@ -51,6 +54,8 @@ export async function getMe(req: Request, res: Response) {
       user: { id: req.userId, email: req.userEmail, full_name: profile?.full_name ?? null },
       store,
       stores,
+      // Newer terms are waiting for an answer.
+      terms_due: askTerms,
       // Belongs to an account, but every store they could open was closed.
       locked_out: !!accountId && access.length === 0,
       billing,
@@ -63,7 +68,7 @@ export async function getMe(req: Request, res: Response) {
  *
  * Removes the login. Invoices a staff member created stay on the store.
  * The owner can delete the account only when nobody else is on the team;
- * that also deletes all of their stores. A Stripe subscription is not canceled here.
+ * that also deletes all of their stores and pictures. A Stripe subscription is not canceled here.
  */
 export async function deleteAccount(req: Request, res: Response) {
   const userId = req.userId!;
@@ -73,6 +78,7 @@ export async function deleteAccount(req: Request, res: Response) {
     .eq("user_id", userId);
   if (memberError) throw new ApiError(500, memberError.message);
 
+  let closedStores: string[] = [];
   const owned = (memberships ?? []).find((row) => row.role === "owner");
   if (owned) {
     const accountId = (owned.stores as unknown as { account_id: string }).account_id;
@@ -96,6 +102,7 @@ export async function deleteAccount(req: Request, res: Response) {
     // The other stores belong to the first one and go with it.
     const { error: storeError } = await supabase.from("stores").delete().eq("id", accountId);
     if (storeError) throw new ApiError(500, storeError.message);
+    closedStores = storeIds;
   }
 
   const { error: inviteError } = await supabase.from("store_invites").delete().eq("invited_by", userId);
@@ -103,5 +110,6 @@ export async function deleteAccount(req: Request, res: Response) {
 
   const { error: deleteError } = await supabase.auth.admin.deleteUser(userId);
   if (deleteError) throw new ApiError(500, deleteError.message);
+  await deleteStoreFiles(closedStores);
   res.status(204).send();
 }

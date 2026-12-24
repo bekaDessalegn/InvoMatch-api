@@ -1,7 +1,9 @@
 import { Router } from "express";
 
 import { adminRouter } from "./admin.routes";
+import { getLegal } from "../controllers/legal.controller";
 import { runNotificationJobs } from "../controllers/notifications.controller";
+import { asyncHandler } from "../middleware/asyncHandler";
 import { billingRouter } from "./billing.routes";
 import { creditsRouter } from "./credits.routes";
 import { deliveriesRouter } from "./deliveries.routes";
@@ -18,6 +20,8 @@ import { teamRouter } from "./team.routes";
 import { vendorsRouter } from "./vendors.routes";
 
 export const apiRouter = Router();
+
+apiRouter.get("/legal", asyncHandler(getLegal));
 
 // Auth/onboarding — require a valid session but (deliberately) not yet a
 // store membership, since /stores is how a new user creates their first one.

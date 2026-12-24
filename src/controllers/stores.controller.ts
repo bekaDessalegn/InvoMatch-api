@@ -4,7 +4,7 @@ import { z } from "zod";
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
 import { accountStores } from "../services/priceBook";
-import { upsertProfile } from "../utils/access";
+import { recordTerms, termsVersionField, upsertProfile } from "../utils/access";
 import { assertEveryStore } from "./margins.controller";
 
 const marginField = z
@@ -16,6 +16,7 @@ const createStoreSchema = z.object({
   name: z.string().min(1, "Store name is required"),
   full_name: z.string().min(1, "Your name is required"),
   target_margin_percent: marginField,
+  terms_version: termsVersionField,
 });
 
 /**
@@ -60,6 +61,7 @@ export async function createStore(req: Request, res: Response) {
   }
 
   await upsertProfile(req.userId!, req.userEmail ?? "", parsed.data.full_name);
+  await recordTerms(req.userId!, parsed.data.terms_version);
 
   res.status(201).json({ data: { ...store, role: "owner" } });
 }

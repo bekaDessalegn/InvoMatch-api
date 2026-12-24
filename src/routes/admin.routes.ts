@@ -14,11 +14,11 @@ import {
 import {
   getAdminActivity,
   getAdminAnalytics,
-  getAdminInvoice,
   listAdminDeliveries,
   listAdminInvoices,
 } from "../controllers/adminInsights.controller";
 import { listAnnouncements, previewAnnouncement, sendAnnouncement } from "../controllers/announcements.controller";
+import { getAdminLegal, getAdminLegalVersion, publishLegal } from "../controllers/legal.controller";
 import { asyncHandler } from "../middleware/asyncHandler";
 import { authenticate } from "../middleware/auth";
 import { requirePlatformAdmin } from "../middleware/platformAdmin";
@@ -35,11 +35,13 @@ adminRouter.get("/stores/:id", asyncHandler(getAdminStore));
 adminRouter.patch("/stores/:id/subscription", asyncHandler(patchAdminStoreSubscription));
 adminRouter.post("/stores/:id/end-trial", asyncHandler(postAdminEndTrial));
 adminRouter.get("/invoices", asyncHandler(listAdminInvoices));
-adminRouter.get("/invoices/:id", asyncHandler(getAdminInvoice));
 adminRouter.get("/deliveries", asyncHandler(listAdminDeliveries));
 adminRouter.get("/activity", asyncHandler(getAdminActivity));
 adminRouter.get("/analytics", asyncHandler(getAdminAnalytics));
 adminRouter.post("/stores/:id/scans", asyncHandler(postAdminScanAdjustment));
+adminRouter.get("/legal", asyncHandler(getAdminLegal));
+adminRouter.get("/legal/:id", asyncHandler(getAdminLegalVersion));
+adminRouter.post("/legal", asyncHandler(publishLegal));
 adminRouter.get("/announcements", asyncHandler(listAnnouncements));
 adminRouter.post("/announcements/preview", asyncHandler(previewAnnouncement));
 adminRouter.post("/announcements", asyncHandler(sendAnnouncement));
