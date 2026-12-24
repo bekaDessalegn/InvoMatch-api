@@ -284,7 +284,9 @@ function readLine(li: RawLine, pricedEach: boolean): ParsedInvoiceLineItem | nul
   const fullCases = finite(li.full_cases);
   const bottles = finite(li.loose_bottles);
   let loose = false;
-  if (fullCases !== null && bottles !== null && fullCases >= 0 && bottles >= 0) {
+  // Separate Cases and Units columns are another layout, handled above.
+  const caseColumns = cases !== null || units !== null;
+  if (!caseColumns && fullCases !== null && bottles !== null && fullCases >= 0 && bottles >= 0) {
     if (fullCases + bottles === 0) return null;
     const count = fullCases === 0 ? bottles : bottles > 0 && read !== null && read > 1 ? fullCases * read + bottles : null;
     if (count !== null) {
