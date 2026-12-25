@@ -564,11 +564,13 @@ export async function setStoreSubscriptionOverride(
   return accessOf(storeId);
 }
 
-export async function markCanceled(storeId: string): Promise<void> {
+/** Only when the subscription that ended is the store's own, not one it was switched away from. */
+export async function markCanceled(storeId: string, subscriptionId: string): Promise<void> {
   const { error } = await supabase
     .from("stores")
     .update({ subscription_status: "canceled", stripe_subscription_id: null })
-    .eq("id", storeId);
+    .eq("id", storeId)
+    .eq("stripe_subscription_id", subscriptionId);
   if (error) throw new ApiError(500, error.message);
 }
 

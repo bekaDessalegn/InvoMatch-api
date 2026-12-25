@@ -138,6 +138,11 @@ export async function createCheckout(input: {
   const returnBase = env.publicBaseUrl.replace(/\/$/, "");
 
   if (input.plan) {
+    const paying = store.subscription_status === "active" && !!store.subscription_plan && isPlanId(store.subscription_plan);
+    if (paying && store.subscription_plan === input.plan) {
+      throw new ApiError(409, `This store is already on ${PLANS[input.plan].name}.`);
+    }
+    const oldPlan = paying ? PLANS[store.subscription_plan as PlanId].name : null;
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
       customer: store.stripe_customer_id ?? undefined,
@@ -147,6 +152,11 @@ export async function createCheckout(input: {
       cancel_url: `${returnBase}/billing/return?status=cancel`,
       client_reference_id: input.storeId,
       metadata: { store_id: input.storeId, plan: input.plan },
+      ...(oldPlan && {
+        custom_text: {
+          submit: { message: `Your ${oldPlan} plan ends when this one starts, and its unused scans end with it. You are not charged for ${oldPlan} again.` },
+        },
+      }),
       // An owner can pay for several stores, so the receipt says which one.
       subscription_data: { description: `InvoMatch for ${store.name}`, metadata: { store_id: input.storeId, plan: input.plan } },
     });
@@ -191,12 +201,58 @@ export async function planRenews(storeId: string): Promise<boolean> {
   if (!env.stripeSecretKey || !store.stripe_subscription_id) return false;
   try {
     const subscription = await stripeClient().subscriptions.retrieve(store.stripe_subscription_id);
-    const ended = subscription.status === "canceled" || subscription.status === "incomplete_expired";
-    return !ended && !subscription.cancel_at_period_end && !subscription.cancel_at;
+    return !isOver(subscription) && !subscription.cancel_at_period_end && !subscription.cancel_at;
   } catch (error) {
-    if (error instanceof Stripe.errors.StripeInvalidRequestError && error.code === "resource_missing") return false;
+    if (isMissing(error)) return false;
     console.error("Could not check the plan in Stripe", error instanceof Error ? error.message : error);
     throw new ApiError(502, "Couldn't check this store's plan. Please try again in a moment.");
+  }
+}
+
+const isOver = (subscription: Stripe.Subscription) =>
+  subscription.status === "canceled" || subscription.status === "incomplete_expired";
+
+const isMissing = (error: unknown) =>
+  error instanceof Stripe.errors.StripeInvalidRequestError && error.code === "resource_missing";
+
+/**
+ * False when the store has moved on to a newer subscription. A checkout page
+ * opened again, or a late event, must not bring the old plan back.
+ */
+async function isCurrent(stripe: Stripe, storeId: string, subscription: Stripe.Subscription): Promise<boolean> {
+  if (isOver(subscription)) return false;
+  const known = (await loadStore(storeId)).stripe_subscription_id;
+  if (!known || known === subscription.id) return true;
+  try {
+    const other = await stripe.subscriptions.retrieve(known);
+    return isOver(other) || other.created <= subscription.created;
+  } catch (error) {
+    if (isMissing(error)) return true;
+    throw error;
+  }
+}
+
+/**
+ * A store pays for one plan. Switching starts a new subscription, so the ones
+ * before it end now, with no refund for the rest of their month. An error is
+ * thrown on, so that Stripe sends the event again and nobody pays twice.
+ */
+async function endOlderPlans(stripe: Stripe, storeId: string, current: Stripe.Subscription, previousId: string | null): Promise<void> {
+  const older = new Set<string>();
+  if (previousId && previousId !== current.id) older.add(previousId);
+  const customer = typeof current.customer === "string" ? current.customer : current.customer.id;
+  for await (const other of stripe.subscriptions.list({ customer, limit: 100 })) {
+    if (other.id !== current.id && other.metadata?.store_id === storeId && other.created <= current.created) older.add(other.id);
+  }
+  for (const id of older) {
+    try {
+      if (isOver(await stripe.subscriptions.retrieve(id))) continue;
+      await stripe.subscriptions.cancel(id);
+    } catch (error) {
+      // The checkout page and the webhook can both get here for the same switch.
+      if (isMissing(error)) continue;
+      throw error;
+    }
   }
 }
 
@@ -224,10 +280,14 @@ async function applyCheckoutSession(stripe: ReturnType<typeof stripeClient>, ses
   const topup = session.metadata?.topup;
 
   if (session.mode === "subscription" && plan && isPlanId(plan)) {
-    const subscriptionId = typeof session.subscription === "string" ? session.subscription : null;
+    const subscriptionId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
+    if (!subscriptionId) return;
+    const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+    if (!(await isCurrent(stripe, storeId, subscription))) return;
+    const previousId = (await loadStore(storeId)).stripe_subscription_id;
     await markSubscribed({ storeId, plan, customerId, subscriptionId });
-    const periodEnd = subscriptionId ? periodEndOf(await stripe.subscriptions.retrieve(subscriptionId)) : null;
-    await replacePlanScans(storeId, plan, periodEnd, session.id);
+    await replacePlanScans(storeId, plan, periodEndOf(subscription), session.id);
+    await endOlderPlans(stripe, storeId, subscription, previousId);
     return;
   }
 
@@ -263,6 +323,12 @@ export async function handleStripeEvent(rawBody: Buffer, signature: string | und
       (priceId ? planForPrice(priceId) : null) ??
       (subscription.metadata?.plan && isPlanId(subscription.metadata.plan) ? subscription.metadata.plan : null);
     if (!storeId || !plan) return;
+    if (!(await isCurrent(stripe, storeId, subscription))) {
+      // Left over from a switch made before older plans were ended.
+      console.error(`Store ${storeId} was charged for an old plan. Refund invoice ${invoice.id} in Stripe.`);
+      if (!isOver(subscription)) await stripe.subscriptions.cancel(subscriptionId);
+      return;
+    }
     await markSubscribed({
       storeId,
       plan,
@@ -283,6 +349,7 @@ export async function handleStripeEvent(rawBody: Buffer, signature: string | und
       (priceId ? planForPrice(priceId) : null) ??
       (subscription.metadata?.plan && isPlanId(subscription.metadata.plan) ? subscription.metadata.plan : null);
     if (!storeId || !plan || subscription.status !== "active") return;
+    if (!(await isCurrent(stripe, storeId, subscription))) return;
     const periodEnd = periodEndOf(subscription);
     await markSubscribed({
       storeId,
@@ -297,7 +364,7 @@ export async function handleStripeEvent(rawBody: Buffer, signature: string | und
   if (event.type === "customer.subscription.deleted") {
     const subscription = event.data.object;
     const storeId = subscription.metadata?.store_id;
-    if (storeId) await markCanceled(storeId);
+    if (storeId) await markCanceled(storeId, subscription.id);
   }
 }
 
