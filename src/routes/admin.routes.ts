@@ -7,6 +7,7 @@ import {
   listAdminStores,
   listAdminUsers,
   patchAdminSettings,
+  patchAdminStoreRegisters,
   patchAdminStoreSubscription,
   postAdminEndTrial,
   postAdminScanAdjustment,
@@ -33,6 +34,7 @@ adminRouter.get("/users", asyncHandler(listAdminUsers));
 adminRouter.get("/stores", asyncHandler(listAdminStores));
 adminRouter.get("/stores/:id", asyncHandler(getAdminStore));
 adminRouter.patch("/stores/:id/subscription", asyncHandler(patchAdminStoreSubscription));
+adminRouter.patch("/stores/:id/registers", asyncHandler(patchAdminStoreRegisters));
 adminRouter.post("/stores/:id/end-trial", asyncHandler(postAdminEndTrial));
 adminRouter.get("/invoices", asyncHandler(listAdminInvoices));
 adminRouter.get("/deliveries", asyncHandler(listAdminDeliveries));

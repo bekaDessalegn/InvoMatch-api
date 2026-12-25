@@ -33,6 +33,8 @@ const overrideSchema = z.object({
 });
 const MAX_FREE_DAYS = 366;
 
+const registersSchema = z.object({ enabled: z.boolean() });
+
 const adjustSchema = z.object({
   delta: z.number().int().refine((value) => value !== 0, "Enter a number of scans to add or remove."),
   note: z.string().min(1, "Add a short note so the change has a reason."),
@@ -126,7 +128,7 @@ export async function listAdminStores(_req: Request, res: Response) {
       supabase.from("platform_settings").select("subscription_mode").eq("id", 1).single(),
       supabase
         .from("stores")
-        .select("id, account_id, name, archived_at, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at")
+        .select("id, account_id, name, archived_at, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at, register_features")
         .order("created_at", { ascending: false }),
       supabase.from("store_members").select("store_id, user_id, role").eq("role", "owner"),
       supabase.from("user_profiles").select("user_id, email, full_name"),
@@ -188,7 +190,7 @@ export async function getAdminStore(req: Request, res: Response) {
     await Promise.all([
       supabase
         .from("stores")
-        .select("id, account_id, name, address, archived_at, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at, stripe_customer_id")
+        .select("id, account_id, name, address, archived_at, subscription_status, subscription_plan, subscription_override, grace_until, trial_ends_at, created_at, stripe_customer_id, register_features")
         .eq("id", storeId)
         .maybeSingle(),
       supabase.from("store_members").select("user_id, role, created_at").eq("store_id", storeId),
@@ -308,6 +310,21 @@ export async function patchAdminStoreSubscription(req: Request, res: Response) {
   }
   const override = choice === "platform" ? null : choice;
   const data = await setStoreSubscriptionOverride(storeId, override, freeUntil === null);
+  res.json({ data });
+}
+
+/** Register features are off for a store until they are turned on here. */
+export async function patchAdminStoreRegisters(req: Request, res: Response) {
+  const parsed = registersSchema.safeParse(req.body);
+  if (!parsed.success) throw new ApiError(400, "Choose on or off.", parsed.error.flatten());
+  const { data, error } = await supabase
+    .from("stores")
+    .update({ register_features: parsed.data.enabled })
+    .eq("id", req.params.id as string)
+    .select("register_features")
+    .maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  if (!data) throw new ApiError(404, "Store not found");
   res.json({ data });
 }
 

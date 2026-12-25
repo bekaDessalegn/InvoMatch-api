@@ -32,7 +32,7 @@ export async function getMe(req: Request, res: Response) {
     const [{ data: rows, error }, margins, plans] = await Promise.all([
       supabase
         .from("stores")
-        .select("id, name, address, subscription_status, subscription_plan, created_at")
+        .select("id, name, address, subscription_status, subscription_plan, created_at, register_features")
         .in("id", access.map((entry) => entry.id)),
       loadMargins(accountId),
       // Every store has its own plan and scans.
