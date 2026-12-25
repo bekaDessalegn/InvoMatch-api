@@ -1,5 +1,6 @@
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
+import { removeFromStorage, signStoragePaths } from "./storage";
 
 interface ShortLine {
   invoice_line_item_id: string;
@@ -8,8 +9,9 @@ interface ShortLine {
   unit_price: number;
 }
 
+/** The open credit made by delivery checks. Damage logged by hand is kept apart. */
 async function openCredit(invoiceId: string): Promise<string | null> {
-  const { data, error } = await supabase.from("credits").select("id").eq("invoice_id", invoiceId).eq("status", "open").maybeSingle();
+  const { data, error } = await supabase.from("credits").select("id").eq("invoice_id", invoiceId).eq("status", "open").eq("source", "delivery").maybeSingle();
   if (error) throw new ApiError(500, error.message);
   return (data?.id as string | undefined) ?? null;
 }
@@ -166,12 +168,29 @@ export interface CreditRow {
   closed_at: string | null;
   amount_received: number | null;
   created_at: string;
+  source: "delivery" | "manual";
+  picked_up_at: string | null;
+  picked_up_by: string | null;
+  closed_by: string | null;
   vendors: { name: string; contact_info: string | null } | null;
-  credit_lines: { id: string; invoice_line_item_id: string | null; name: string; quantity: number; unit_price: number; reason: "missing" | "damaged" }[];
+  credit_lines: {
+    id: string;
+    invoice_line_item_id: string | null;
+    name: string;
+    quantity: number;
+    unit_price: number;
+    reason: "missing" | "damaged";
+    photo_paths: string[];
+    note: string | null;
+    invoice_id: string | null;
+    invoice_number: string | null;
+    created_by: string | null;
+    created_at: string;
+  }[];
 }
 
 const SELECT =
-  "id, store_id, invoice_id, invoice_number, status, requested_at, closed_at, amount_received, created_at, vendors(name, contact_info), credit_lines(id, invoice_line_item_id, name, quantity, unit_price, reason)";
+  "id, store_id, invoice_id, invoice_number, status, requested_at, closed_at, amount_received, created_at, source, picked_up_at, picked_up_by, closed_by, vendors(name, contact_info), credit_lines(id, invoice_line_item_id, name, quantity, unit_price, reason, photo_paths, note, invoice_id, invoice_number, created_by, created_at)";
 
 export function creditAmount(credit: Pick<CreditRow, "credit_lines">): number {
   return Math.round(credit.credit_lines.reduce((sum, line) => sum + Number(line.quantity) * Number(line.unit_price), 0) * 100) / 100;
@@ -183,21 +202,104 @@ export async function loadCredits(storeIds: string[]): Promise<CreditRow[]> {
   return (data ?? []) as unknown as CreditRow[];
 }
 
-export function presentCredit(credit: CreditRow, storeName: string | null) {
-  return {
+/** What the app shows, with links to the photos and the names of who did what. */
+export async function presentCredits(credits: CreditRow[], storeName: (storeId: string) => string | null) {
+  const lines = credits.flatMap((credit) => credit.credit_lines);
+  const people = [
+    ...new Set([...credits.flatMap((credit) => [credit.picked_up_by, credit.closed_by]), ...lines.map((line) => line.created_by)].filter((id) => id !== null)),
+  ];
+  const [links, profiles] = await Promise.all([
+    signStoragePaths("delivery-photos", lines.flatMap((line) => line.photo_paths)),
+    people.length === 0
+      ? { data: [], error: null }
+      : supabase.from("user_profiles").select("user_id, full_name").in("user_id", people),
+  ]);
+  if (profiles.error) throw new ApiError(500, profiles.error.message);
+  const names = new Map((profiles.data ?? []).map((row) => [row.user_id as string, row.full_name as string | null]));
+  const nameOf = (id: string | null) => (id && names.get(id)) || null;
+
+  return credits.map((credit) => ({
     id: credit.id,
     store_id: credit.store_id,
-    store_name: storeName,
+    store_name: storeName(credit.store_id),
     vendor_name: credit.vendors?.name ?? "Unknown supplier",
     vendor_contact: credit.vendors?.contact_info ?? null,
     invoice_id: credit.invoice_id,
     invoice_number: credit.invoice_number,
+    source: credit.source,
     status: credit.status,
     amount: creditAmount(credit),
     amount_received: credit.amount_received == null ? null : Number(credit.amount_received),
     requested_at: credit.requested_at,
+    picked_up_at: credit.picked_up_at,
+    picked_up_by_name: nameOf(credit.picked_up_by),
     closed_at: credit.closed_at,
+    closed_by_name: nameOf(credit.closed_by),
     created_at: credit.created_at,
-    lines: credit.credit_lines.map((line) => ({ ...line, quantity: Number(line.quantity), unit_price: Number(line.unit_price) })),
-  };
+    lines: [...credit.credit_lines]
+      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .map(({ photo_paths, created_by, ...line }) => ({
+        ...line,
+        quantity: Number(line.quantity),
+        unit_price: Number(line.unit_price),
+        photo_urls: photo_paths.flatMap((path) => links.get(path) ?? []),
+        created_by_name: nameOf(created_by),
+      })),
+  }));
+}
+
+async function openClaim(storeId: string, vendorId: string): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("credits")
+    .select("id")
+    .eq("store_id", storeId)
+    .eq("vendor_id", vendorId)
+    .eq("status", "open")
+    .eq("source", "manual")
+    .maybeSingle();
+  if (error) throw new ApiError(500, error.message);
+  return (data?.id as string | undefined) ?? null;
+}
+
+/**
+ * Adds one damaged item to the claim that is being collected for a supplier,
+ * and starts a new claim when the last one was already sent.
+ */
+export async function logDamage(
+  storeId: string,
+  vendorId: string,
+  line: {
+    name: string;
+    quantity: number;
+    unit_price: number;
+    note: string | null;
+    invoice_id: string | null;
+    invoice_number: string | null;
+    photo_paths: string[];
+    created_by: string;
+  }
+): Promise<string> {
+  let creditId = await openClaim(storeId, vendorId);
+  if (!creditId) {
+    const { data, error } = await supabase
+      .from("credits")
+      .insert({ store_id: storeId, vendor_id: vendorId, invoice_number: "", source: "manual" })
+      .select("id")
+      .single();
+    // Two people logged at the same moment: the other one started it.
+    if (error?.code === "23505") creditId = (await openClaim(storeId, vendorId))!;
+    else if (error) throw new ApiError(500, error.message);
+    else creditId = data.id as string;
+  }
+  const { error } = await supabase.from("credit_lines").insert({ ...line, credit_id: creditId, reason: "damaged" });
+  if (error) throw new ApiError(500, error.message);
+  return creditId;
+}
+
+/** Takes one item off a claim that was not sent yet, with its photos. */
+export async function removeDamage(creditId: string, lineId: string): Promise<void> {
+  const { data, error } = await supabase.from("credit_lines").delete().eq("id", lineId).eq("credit_id", creditId).select("photo_paths");
+  if (error) throw new ApiError(500, error.message);
+  await dropIfEmpty(creditId);
+  await removeFromStorage("delivery-photos", (data ?? []).flatMap((row) => row.photo_paths as string[]));
 }

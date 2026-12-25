@@ -333,7 +333,7 @@ export async function deleteInvoice(req: Request, res: Response) {
   await assertCanChangeInvoice(req, existing);
 
   // Nothing left to ask the supplier about. Closed credits keep their record.
-  const { error: creditError } = await supabase.from("credits").delete().eq("invoice_id", existing.id).eq("status", "open");
+  const { error: creditError } = await supabase.from("credits").delete().eq("invoice_id", existing.id).eq("status", "open").eq("source", "delivery");
   if (creditError) throw new ApiError(500, creditError.message);
   const { error } = await supabase.from("invoices").delete().eq("id", existing.id).eq("store_id", storeId);
   if (error) throw new ApiError(500, error.message);

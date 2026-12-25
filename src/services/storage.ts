@@ -48,6 +48,21 @@ export async function signStoragePath(
   return data.signedUrl;
 }
 
+/** Short-lived links for many files at once, by path. A missing file has none. */
+export async function signStoragePaths(bucket: "invoice-photos" | "delivery-photos", paths: string[]): Promise<Map<string, string>> {
+  if (paths.length === 0) return new Map();
+  const { data, error } = await supabase.storage.from(bucket).createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
+  if (error) return new Map();
+  return new Map(data.flatMap((file) => (file.path && file.signedUrl ? [[file.path, file.signedUrl] as const] : [])));
+}
+
+/** For files whose record is gone. One that will not go is logged, not reported. */
+export async function removeFromStorage(bucket: "invoice-photos" | "delivery-photos", paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  const { error } = await supabase.storage.from(bucket).remove(paths);
+  if (error) console.error(`Could not delete files in ${bucket}:`, error.message);
+}
+
 /**
  * Deletes every invoice and delivery picture of these stores. The records are
  * already gone by now, so a file that will not go is logged, not reported.

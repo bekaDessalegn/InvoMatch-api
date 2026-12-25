@@ -25,3 +25,6 @@ export const upload = multer({
  * captured across many photos.
  */
 export const uploadMultiple = upload.array("files", 25);
+
+/** Up to 5 photos of one damaged item, for `/credits/damage`. */
+export const uploadDamage = upload.array("files", 5);

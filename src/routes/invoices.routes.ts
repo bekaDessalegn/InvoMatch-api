@@ -11,7 +11,7 @@ import {
   matchInvoiceLines,
   updateInvoice,
 } from "../controllers/invoices.controller";
-import { postDamaged } from "../controllers/credits.controller";
+import { listPickups, postDamaged } from "../controllers/credits.controller";
 import { asyncHandler } from "../middleware/asyncHandler";
 import { authenticate, requireStore, storeOf } from "../middleware/auth";
 import { uploadMultiple } from "../middleware/upload";
@@ -31,6 +31,7 @@ invoicesRouter.patch("/:id", asyncHandler(updateInvoice));
 invoicesRouter.delete("/:id", asyncHandler(deleteInvoice));
 invoicesRouter.post("/:id/confirm", asyncHandler(confirmInvoice));
 invoicesRouter.post("/:id/damaged", asyncHandler(postDamaged));
+invoicesRouter.get("/:id/pickups", asyncHandler(listPickups));
 invoicesRouter.post("/:id/barcodes", asyncHandler(learnBarcode));
 invoicesRouter.post("/match", asyncHandler(matchInvoiceLines));
 
