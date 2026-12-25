@@ -4,6 +4,7 @@ import { z } from "zod";
 import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
 import { accountStores } from "../services/priceBook";
+import { planRenews } from "../services/stripeBilling";
 import { recordTerms, termsVersionField, upsertProfile } from "../utils/access";
 import { assertEveryStore } from "./margins.controller";
 
@@ -98,8 +99,8 @@ async function assertFreeName(accountId: string, name: string, exceptId?: string
 }
 
 /**
- * POST /stores/add — another store on the same account. It shares the plan,
- * scans, suppliers, catalog and margins. The owner can always open it, and
+ * POST /stores/add — another store on the same account. It shares the
+ * suppliers, catalog and margins, and has its own plan and scans. The owner can always open it, and
  * so can the admin who added it.
  */
 export async function addStore(req: Request, res: Response) {
@@ -176,6 +177,10 @@ export async function archiveStore(req: Request, res: Response) {
   const open = (await accountStores(req.accountId!)).filter((store) => !store.archived_at);
   if (!open.some((store) => store.id === req.params.id)) throw new ApiError(404, "Store not found");
   if (open.length === 1) throw new ApiError(409, "You need at least one open store.");
+  // A closed store leaves the app, and the owner could no longer reach its plan.
+  if (await planRenews(req.params.id as string)) {
+    throw new ApiError(409, "This store has a plan that renews every month. Cancel it on the Plan page first, then archive the store.");
+  }
   const { error } = await supabase.from("stores").update({ archived_at: new Date().toISOString() }).eq("id", req.params.id);
   if (error) throw new ApiError(500, error.message);
   res.status(204).send();

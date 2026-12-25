@@ -20,28 +20,29 @@ const audienceSchema = z.object({
 type Audience = z.infer<typeof audienceSchema>;
 
 async function peopleIn(audience: Audience): Promise<string[]> {
-  type Account = { id: string; account_id: string; subscription_status: string; subscription_plan: string | null; trial_ends_at: string | null };
+  type Row = { id: string; account_id: string; archived_at: string | null; subscription_status: string; subscription_plan: string | null; trial_ends_at: string | null };
   const [members, stores] = await Promise.all([
     readAll<{ user_id: string; role: string; store_id: string }>((from, to) =>
       supabase.from("store_members").select("user_id, role, store_id").order("id").range(from, to)
     ),
-    readAll<Account>((from, to) =>
-      supabase.from("stores").select("id, account_id, subscription_status, subscription_plan, trial_ends_at").order("id").range(from, to)
+    readAll<Row>((from, to) =>
+      supabase.from("stores").select("id, account_id, archived_at, subscription_status, subscription_plan, trial_ends_at").order("id").range(from, to)
     ),
   ]);
-  const accountOf = new Map(stores.map((store) => [store.id, store.account_id]));
-  const accounts = new Map(stores.filter((store) => store.id === store.account_id).map((store) => [store.id, store]));
+  const storeById = new Map(stores.map((store) => [store.id, store]));
   const roles = { everyone: ["owner", "admin", "worker"], owners: ["owner"], managers: ["owner", "admin"], workers: ["worker"] }[audience.role];
 
   const people = members.filter((member) => {
     if (!roles.includes(member.role)) return false;
-    const account = accounts.get(accountOf.get(member.store_id) ?? "");
-    if (!account || (audience.account_id && account.id !== audience.account_id)) return false;
-    const paying = account.subscription_status === "active" && !!account.subscription_plan;
+    const store = storeById.get(member.store_id);
+    if (!store || (audience.account_id && store.account_id !== audience.account_id)) return false;
+    if (audience.plan === "any") return true;
+    // Every store has its own plan, so "no plan" also finds an owner who pays
+    // for one store and not for another.
+    if (store.archived_at) return false;
+    const paying = store.subscription_status === "active" && !!store.subscription_plan;
     if (audience.plan === "paying") return paying;
-    if (audience.plan === "trial") return !paying && inTrial(account);
-    if (audience.plan === "none") return !paying && !inTrial(account);
-    return true;
+    return !paying && inTrial(store) === (audience.plan === "trial");
   });
   return [...new Set(people.map((member) => member.user_id))];
 }

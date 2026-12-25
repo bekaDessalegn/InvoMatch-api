@@ -147,7 +147,8 @@ export async function createCheckout(input: {
       cancel_url: `${returnBase}/billing/return?status=cancel`,
       client_reference_id: input.storeId,
       metadata: { store_id: input.storeId, plan: input.plan },
-      subscription_data: { metadata: { store_id: input.storeId, plan: input.plan } },
+      // An owner can pay for several stores, so the receipt says which one.
+      subscription_data: { description: `InvoMatch for ${store.name}`, metadata: { store_id: input.storeId, plan: input.plan } },
     });
     if (!session.url) throw new ApiError(500, "Stripe did not return a checkout link.");
     return session.url;
@@ -159,6 +160,7 @@ export async function createCheckout(input: {
     customer: store.stripe_customer_id ?? undefined,
     customer_email: store.stripe_customer_id ? undefined : input.email,
     line_items: [{ price: priceIdForTopup(input.topup), quantity: 1 }],
+    payment_intent_data: { description: `InvoMatch scans for ${store.name}` },
       success_url: `${returnBase}/billing/return?status=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${returnBase}/billing/return?status=cancel`,
       client_reference_id: input.storeId,
@@ -181,6 +183,21 @@ export async function createPortal(storeId: string): Promise<string> {
     return_url: `${env.publicBaseUrl.replace(/\/$/, "")}/billing/return?status=portal`,
   });
   return session.url;
+}
+
+/** True while Stripe will charge this store again. False once the plan is set to end. */
+export async function planRenews(storeId: string): Promise<boolean> {
+  const store = await loadStore(storeId);
+  if (!env.stripeSecretKey || !store.stripe_subscription_id) return false;
+  try {
+    const subscription = await stripeClient().subscriptions.retrieve(store.stripe_subscription_id);
+    const ended = subscription.status === "canceled" || subscription.status === "incomplete_expired";
+    return !ended && !subscription.cancel_at_period_end && !subscription.cancel_at;
+  } catch (error) {
+    if (error instanceof Stripe.errors.StripeInvalidRequestError && error.code === "resource_missing") return false;
+    console.error("Could not check the plan in Stripe", error instanceof Error ? error.message : error);
+    throw new ApiError(502, "Couldn't check this store's plan. Please try again in a moment.");
+  }
 }
 
 export async function fulfillCheckoutSession(sessionId: string): Promise<void> {

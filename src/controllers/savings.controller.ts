@@ -5,9 +5,8 @@ import { supabase } from "../db/supabase";
 import { ApiError } from "../middleware/errorHandler";
 import { creditAmount, loadCredits } from "../services/credits";
 import { accountStores, cheaperOffers, loadPriceBook, priceAlerts, storeDifferences, storePrices, supplierPrices } from "../services/priceBook";
-import { loadStore, PLANS, type PlanId } from "../services/billing";
+import { isPlanId, loadStore, PLANS, TOPUPS } from "../services/billing";
 import { applyListedPrices } from "../services/stripeBilling";
-import { TOPUPS } from "../services/billing";
 import { money } from "../utils/cost";
 import { readAll } from "../utils/page";
 
@@ -104,13 +103,19 @@ export async function getSavings(req: Request, res: Response) {
   const open = credits.filter((credit) => credit.status === "open" || credit.status === "requested");
   const thisMonth = (value: string) => monthKey(new Date(value), timeZone) === current;
 
-  let plan: { name: string; amount_cents: number } | null = null;
+  // What the stores in this report pay for their plans.
+  let plan: { name: string; amount_cents: number; count: number } | null = null;
   if (req.storeRole === "owner") {
-    const store = await loadStore(req.accountId!);
-    if (store.subscription_status === "active" && store.subscription_plan && store.subscription_plan in PLANS) {
+    const paid = (await Promise.all(req.storeIds!.map(loadStore))).flatMap((store) =>
+      store.subscription_status === "active" && store.subscription_plan && isPlanId(store.subscription_plan) ? [store.subscription_plan] : []
+    );
+    if (paid.length > 0) {
       const listed = await applyListedPrices({ plans: PLANS, topups: TOPUPS });
-      const found = listed.plans[store.subscription_plan as PlanId];
-      plan = { name: found.name, amount_cents: found.amountCents };
+      plan = {
+        name: [...new Set(paid.map((id) => listed.plans[id].name))].join(" and "),
+        amount_cents: paid.reduce((sum, id) => sum + listed.plans[id].amountCents, 0),
+        count: paid.length,
+      };
     }
   }
 

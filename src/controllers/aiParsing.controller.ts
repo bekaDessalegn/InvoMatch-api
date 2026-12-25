@@ -38,7 +38,7 @@ export async function parseInvoice(req: Request, res: Response) {
   const firstFile = files[0]!;
 
   const storeId = req.storeId!;
-  const hold = await beginScan(req.accountId!);
+  const hold = await beginScan(storeId);
   let released = false;
   const release = async () => {
     if (released) return;
@@ -183,7 +183,7 @@ export async function analyzeDelivery(req: Request, res: Response) {
     throw new ApiError(400, "This invoice has no line items to match a delivery against.");
   }
 
-  const hold = await beginScan(req.accountId!);
+  const hold = await beginScan(storeId);
   let released = false;
   const release = async () => {
     if (released) return;

@@ -49,7 +49,7 @@ export async function listAdminInvoices(req: Request, res: Response) {
   let query = supabase
     .from("invoices")
     .select(
-      "id, status, source_type, created_at, created_by, stores!inner(name, account_id), deliveries(status, created_at, delivery_line_items(confirmed_quantity, invoice_line_items(quantity)))",
+      "id, status, source_type, created_at, created_by, store_id, stores!inner(name, account_id), deliveries(status, created_at, delivery_line_items(confirmed_quantity, invoice_line_items(quantity)))",
       { count: "exact" },
     )
     .order("created_at", { ascending: false })
@@ -64,7 +64,7 @@ export async function listAdminInvoices(req: Request, res: Response) {
   if (error && error.code !== "PGRST103") throw new ApiError(500, error.message);
 
   type Row = {
-    id: string; status: string; source_type: string; created_at: string; created_by: string | null;
+    id: string; status: string; source_type: string; created_at: string; created_by: string | null; store_id: string;
     stores: { name: string; account_id: string }; deliveries: { status: string; created_at: string; delivery_line_items: LineForCount[] }[];
   };
   const rows = (data ?? []) as unknown as Row[];
@@ -78,6 +78,7 @@ export async function listAdminInvoices(req: Request, res: Response) {
         return {
           id: row.id,
           store_name: row.stores.name,
+          store_id: row.store_id,
           account_id: row.stores.account_id,
           status: row.status,
           source_type: row.source_type,
@@ -96,7 +97,7 @@ export async function listAdminDeliveries(req: Request, res: Response) {
   let query = supabase
     .from("deliveries")
     .select(
-      "id, status, created_at, created_by, stores!inner(name, account_id), delivery_line_items(confirmed_quantity, invoice_line_items(quantity))",
+      "id, status, created_at, created_by, store_id, stores!inner(name, account_id), delivery_line_items(confirmed_quantity, invoice_line_items(quantity))",
       { count: "exact" },
     )
     .order("created_at", { ascending: false })
@@ -108,7 +109,7 @@ export async function listAdminDeliveries(req: Request, res: Response) {
   const { data, error, count } = await query.range(from, from + PAGE_SIZE - 1);
   if (error && error.code !== "PGRST103") throw new ApiError(500, error.message);
   type Row = {
-    id: string; status: string; created_at: string; created_by: string | null;
+    id: string; status: string; created_at: string; created_by: string | null; store_id: string;
     stores: { name: string; account_id: string }; delivery_line_items: LineForCount[];
   };
   const rows = (data ?? []) as unknown as Row[];
@@ -120,6 +121,7 @@ export async function listAdminDeliveries(req: Request, res: Response) {
       rows: rows.map((row) => ({
         id: row.id,
         store_name: row.stores.name,
+        store_id: row.store_id,
         account_id: row.stores.account_id,
         status: rollupDeliveryStatus(row.delivery_line_items, row.status),
         created_at: row.created_at,
@@ -133,15 +135,15 @@ export async function listAdminDeliveries(req: Request, res: Response) {
 export async function getAdminActivity(_req: Request, res: Response) {
   const LIMIT = 15;
   const [invoices, deliveries, stores, credits] = await Promise.all([
-    supabase.from("invoices").select("id, created_at, created_by, stores(name, account_id)").order("created_at", { ascending: false }).limit(LIMIT),
-    supabase.from("deliveries").select("id, status, created_at, created_by, stores(name, account_id), delivery_line_items(confirmed_quantity, invoice_line_items(quantity))").order("created_at", { ascending: false }).limit(LIMIT),
+    supabase.from("invoices").select("id, created_at, created_by, stores(id, name, account_id)").order("created_at", { ascending: false }).limit(LIMIT),
+    supabase.from("deliveries").select("id, status, created_at, created_by, stores(id, name, account_id), delivery_line_items(confirmed_quantity, invoice_line_items(quantity))").order("created_at", { ascending: false }).limit(LIMIT),
     supabase.from("stores").select("id, account_id, name, created_at").order("created_at", { ascending: false }).limit(LIMIT),
-    supabase.from("credits").select("id, closed_at, stores(name, account_id)").eq("status", "received").not("closed_at", "is", null).order("closed_at", { ascending: false }).limit(LIMIT),
+    supabase.from("credits").select("id, closed_at, stores(id, name, account_id)").eq("status", "received").not("closed_at", "is", null).order("closed_at", { ascending: false }).limit(LIMIT),
   ]);
   const failed = invoices.error ?? deliveries.error ?? stores.error ?? credits.error;
   if (failed) throw new ApiError(500, failed.message);
 
-  type InStore = { name: string; account_id: string } | null;
+  type InStore = { id: string; name: string; account_id: string } | null;
   const invoiceRows = (invoices.data ?? []) as unknown as { id: string; created_at: string; created_by: string | null; stores: InStore }[];
   const deliveryRows = (deliveries.data ?? []) as unknown as {
     id: string; status: string; created_at: string; created_by: string | null; stores: InStore; delivery_line_items: LineForCount[];
@@ -150,7 +152,7 @@ export async function getAdminActivity(_req: Request, res: Response) {
   const creditRows = (credits.data ?? []) as unknown as { id: string; closed_at: string; stores: InStore }[];
   const names = await creatorNameMap([...invoiceRows, ...deliveryRows].map((row) => row.created_by));
   const nameOf = (userId: string | null) => (userId ? (names.get(userId) ?? null) : null);
-  const at = (store: InStore) => ({ store_name: store?.name ?? "", account_id: store?.account_id ?? null });
+  const at = (store: InStore) => ({ store_name: store?.name ?? "", store_id: store?.id ?? null, account_id: store?.account_id ?? null });
 
   const events = [
     ...invoiceRows.map((row) => ({ id: row.id, kind: "invoice", at: row.created_at, ...at(row.stores), person: nameOf(row.created_by), status: null as string | null })),

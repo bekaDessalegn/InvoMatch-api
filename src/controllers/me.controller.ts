@@ -25,34 +25,37 @@ export async function getMe(req: Request, res: Response) {
   ]);
   if (profileError) throw new ApiError(500, profileError.message);
 
-  let store = null;
+  let store: Record<string, unknown> | undefined;
   let stores: Record<string, unknown>[] = [];
   let billing = null;
   if (accountId && access.length > 0) {
-    const [{ data: rows, error }, margins, snapshot] = await Promise.all([
+    const [{ data: rows, error }, margins, plans] = await Promise.all([
       supabase
         .from("stores")
         .select("id, name, address, subscription_status, subscription_plan, created_at")
         .in("id", access.map((entry) => entry.id)),
       loadMargins(accountId),
-      billingSnapshot(accountId).then(applyListedPrices),
+      // Every store has its own plan and scans.
+      Promise.all(access.map((entry) => billingSnapshot(entry.id).then(applyListedPrices))),
     ]);
     if (error) throw new ApiError(500, error.message);
     const byId = new Map((rows ?? []).map((row) => [row.id as string, row]));
-    stores = access.map((entry) => ({
+    stores = access.map((entry, index) => ({
       ...byId.get(entry.id),
       target_margin_percent: margins.defaultFor(entry.id),
       role: entry.role,
+      billing: { ...plans[index], stripe_ready: stripeReady() },
     }));
     // The store the app has open. One it can no longer use falls back to the first.
     store = stores.find((entry) => entry.id === req.headers["x-store-id"]) ?? stores[0];
-    billing = { ...snapshot, stripe_ready: stripeReady() };
+    // Versions of the app from before each store had its own plan read it here.
+    billing = store?.billing ?? null;
   }
 
   res.json({
     data: {
       user: { id: req.userId, email: req.userEmail, full_name: profile?.full_name ?? null },
-      store,
+      store: store ?? null,
       stores,
       // Newer terms are waiting for an answer.
       terms_due: askTerms,

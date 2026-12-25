@@ -30,6 +30,8 @@ export type SubscriptionOverride = "on" | "off" | null;
 
 interface StoreBillingRow {
   id: string;
+  /** The owner's first store. Every store has its own plan and scans. */
+  account_id: string;
   name: string;
   subscription_status: string;
   subscription_plan: string | null;
@@ -71,7 +73,11 @@ export async function getSettings(): Promise<PlatformSettings> {
   return { subscription_mode: Boolean(data.subscription_mode), trial_mode: Boolean(data.trial_mode) };
 }
 
-/** Stores get the free trial instead of the grace window while trial mode is on. */
+/**
+ * Stores get the free trial instead of the grace window while trial mode is
+ * on. The trial is for an owner's first store, so their other stores still
+ * get the grace window.
+ */
 export async function setSubscriptionMode(enabled: boolean): Promise<PlatformSettings> {
   const { error } = await supabase
     .from("platform_settings")
@@ -80,14 +86,19 @@ export async function setSubscriptionMode(enabled: boolean): Promise<PlatformSet
   if (error) throw new ApiError(500, error.message);
 
   const settings = await getSettings();
-  if (enabled && !settings.trial_mode) {
+  if (enabled) {
     const graceUntil = new Date(Date.now() + GRACE_DAYS * 24 * 60 * 60 * 1000).toISOString();
-    const { error: graceError } = await supabase
+    const { data: waiting, error: waitingError } = await supabase
       .from("stores")
-      .update({ grace_until: graceUntil })
+      .select("id, account_id")
       .is("grace_until", null)
       .neq("subscription_status", "active");
-    if (graceError) throw new ApiError(500, graceError.message);
+    if (waitingError) throw new ApiError(500, waitingError.message);
+    const ids = (waiting ?? []).filter((store) => !settings.trial_mode || store.id !== store.account_id).map((store) => store.id as string);
+    for (let from = 0; from < ids.length; from += 100) {
+      const { error: graceError } = await supabase.from("stores").update({ grace_until: graceUntil }).in("id", ids.slice(from, from + 100));
+      if (graceError) throw new ApiError(500, graceError.message);
+    }
   }
 
   return settings;
@@ -106,7 +117,7 @@ export async function setTrialMode(enabled: boolean): Promise<PlatformSettings> 
 async function loadStore(storeId: string): Promise<StoreBillingRow> {
   const { data, error } = await supabase
     .from("stores")
-    .select("id, name, subscription_status, subscription_plan, grace_until, trial_started_at, trial_ends_at, stripe_customer_id, stripe_subscription_id, subscription_override")
+    .select("id, account_id, name, subscription_status, subscription_plan, grace_until, trial_started_at, trial_ends_at, stripe_customer_id, stripe_subscription_id, subscription_override")
     .eq("id", storeId)
     .single();
   if (error) throw new ApiError(500, error.message);
@@ -161,6 +172,8 @@ function hash(value: string): string {
 async function trialAvailable(settings: PlatformSettings, store: StoreBillingRow): Promise<boolean> {
   if (!settings.trial_mode) return false;
   if (!subscriptionEnforced(settings.subscription_mode, store.subscription_override)) return false;
+  // One trial for each owner, on their first store. A store added later needs a plan.
+  if (store.id !== store.account_id) return false;
   if (store.trial_started_at || store.subscription_status !== "trial" || store.subscription_plan) return false;
   const { data, error } = await supabase
     .from("trial_claims")
@@ -237,7 +250,7 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
         throw new ApiError(
           402,
           "Your free trial has ended. Choose a plan to keep scanning.",
-          undefined,
+          { store_id: storeId },
           "subscription_required",
         );
       }
@@ -245,7 +258,7 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
         throw new ApiError(
           402,
           "This store needs a plan before it can scan invoices or check deliveries.",
-          undefined,
+          { store_id: storeId },
           "subscription_required",
         );
       }
@@ -256,7 +269,7 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
       throw new ApiError(
         402,
         `You have used all ${TRIAL.scans} scans in your free trial. Choose a plan to keep scanning.`,
-        undefined,
+        { store_id: storeId },
         "scans_exhausted",
       );
     }
@@ -269,7 +282,7 @@ export async function beginScan(storeId: string): Promise<ScanHold> {
     throw new ApiError(
       402,
       "This store is out of scans. The owner can buy more or move to a larger plan.",
-      undefined,
+      { store_id: storeId },
       "scans_exhausted",
     );
   }
@@ -283,13 +296,17 @@ async function warnLowScans(storeId: string): Promise<void> {
   try {
     const balances = await scanBalances(storeId);
     if (balances.plan + balances.topup !== LOW_SCANS) return;
-    const { data, error } = await supabase.from("store_members").select("user_id").eq("store_id", storeId).eq("role", "owner");
-    if (error) throw new Error(error.message);
+    const store = await loadStore(storeId);
+    const [{ data, error }, { count, error: countError }] = await Promise.all([
+      supabase.from("store_members").select("user_id").eq("store_id", storeId).eq("role", "owner"),
+      supabase.from("stores").select("id", { count: "exact", head: true }).eq("account_id", store.account_id).is("archived_at", null),
+    ]);
+    if (error ?? countError) throw new Error((error ?? countError)!.message);
     await notify({
       kind: "low_scans",
       userIds: (data ?? []).map((row) => row.user_id as string),
       storeId,
-      title: `${LOW_SCANS} scans left`,
+      title: (count ?? 0) > 1 ? `${LOW_SCANS} scans left at ${store.name}` : `${LOW_SCANS} scans left`,
       body: "Add scans or move to a larger plan so nobody gets stuck during a delivery.",
       target: { screen: "plan" },
       key: `low_scans:${storeId}:${new Date().toISOString().slice(0, 10)}`,
@@ -477,6 +494,9 @@ export async function markSubscribed(input: {
 
 /** Free access given by hand, and a trial, are one offer: having had one uses up the other. */
 async function useUpTrial(storeId: string): Promise<void> {
+  const store = await loadStore(storeId);
+  // The trial belongs to the first store. Free days for another store leave it alone.
+  if (store.id !== store.account_id) return;
   const { error } = await supabase
     .from("trial_claims")
     .upsert({ owner_hash: await ownerKey(storeId) }, { onConflict: "owner_hash", ignoreDuplicates: true });
