@@ -130,7 +130,13 @@ async function unpaidCredits(now: Date): Promise<void> {
         userIds: await managersOf(credit.store_id),
         storeId: credit.store_id,
         title: `Credit unpaid for ${days} days`,
-        body: `${credit.vendors?.name ?? "A supplier"} still owes you ${dollars(creditAmount(credit))} ${credit.source === "manual" ? "for damaged items" : `from invoice ${credit.invoice_number}`}.`,
+        body: `${credit.vendors?.name ?? "A supplier"} still owes you ${
+          credit.source !== "manual"
+            ? `${dollars(creditAmount(credit))} from invoice ${credit.invoice_number}`
+            : creditAmount(credit) > 0
+              ? `${dollars(creditAmount(credit))} for damaged products`
+              : "a credit for damaged products"
+        }.`,
         target: { screen: "credit", id: credit.id },
         key: `credit_unpaid:${credit.id}:${credit.requested_at}`,
       },

@@ -43,9 +43,6 @@ export async function requestCredit(req: Request, res: Response) {
   const credit = await one(req);
   // A reminder keeps the first date: that is how long the supplier has had.
   if (credit.status !== "requested") {
-    if (credit.source === "manual" && credit.lines.some((line) => !(line.unit_price > 0))) {
-      throw new ApiError(400, "Add a price to every item before you send this.");
-    }
     await move(req, ["open"], { status: "requested", requested_at: new Date().toISOString() }, "This credit is already closed");
   }
   res.json({ data: await one(req) });
@@ -131,13 +128,13 @@ const damageSchema = z.object({
   invoice_id: z.string().uuid().optional(),
   name: z.string().trim().min(1, "Enter what was damaged").max(200),
   quantity: z.coerce.number().positive("Enter how many").max(100_000),
-  /** 0 when the person does not know it. The claim can't be sent before it is filled in. */
+  /** The expected credit. 0 when it is not known: the supplier decides. */
   unit_price: money.default(0),
   note: z.string().trim().max(500).optional(),
 });
 const firstIssue = (error: z.ZodError) => error.issues[0]?.message ?? "Check what you entered";
 
-/** POST /credits/damage: anyone in the store can log a damaged item with photos. */
+/** POST /credits/damage: anyone in the store can report damaged products with photos. */
 export async function postDamage(req: Request, res: Response) {
   const parsed = damageSchema.safeParse(req.body);
   if (!parsed.success) throw new ApiError(400, firstIssue(parsed.error), parsed.error.flatten());
